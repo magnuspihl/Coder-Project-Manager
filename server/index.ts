@@ -11,6 +11,7 @@ import uploadRoutes from './routes/uploads.js';
 import ttsRoutes from './routes/tts.js';
 import sttRoutes from './routes/stt.js';
 import claudeAccountRoutes from './routes/claude-accounts.js';
+import webhookRoutes from './routes/webhooks.js';
 import { requireAuth } from './middleware/auth.js';
 import { securityHeaders, allowedOrigins, corsOriginCheck } from './middleware/security.js';
 import { handleMcpRequest, handleMcpMethodNotAllowed } from './mcp/index.js';
@@ -22,6 +23,7 @@ import { reconnectWorkingTasks, startRateLimitRetryPoller, startWakePoller, star
 import { startWorktreeReconciler } from './services/git.js';
 import { startPortJanitor } from './services/port-janitor.js';
 import { startIssueWatchPoller } from './services/github-issue-watcher.js';
+import { startWebhookDispatcher } from './services/webhooks.js';
 
 // Prevent unhandled promise rejections from crashing the server
 process.on('unhandledRejection', (reason) => {
@@ -57,6 +59,7 @@ app.use('/api', uploadRoutes);
 app.use('/api', ttsRoutes);
 app.use('/api', sttRoutes);
 app.use('/api', claudeAccountRoutes);
+app.use('/api', webhookRoutes);
 
 // MCP endpoint — Bearer-token or cookie-authed, one stateless server per request.
 app.post('/mcp', requireAuth, handleMcpRequest);
@@ -65,6 +68,10 @@ app.delete('/mcp', requireAuth, handleMcpMethodNotAllowed);
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Coder Project Manager running on http://localhost:${PORT}`);
+  // Outgoing webhooks: resume any deliveries still pending from before the
+  // restart. Started before task reconnect so the status changes it makes are
+  // delivered promptly rather than on the next timer tick.
+  try { startWebhookDispatcher(); } catch (err) { console.error('[webhooks] Could not start dispatcher:', (err as Error).message?.slice(0, 200)); }
   // An audit's runner lives in memory; whatever a restart left 'running' is not running.
   try { abandonRunningAudits(); } catch (err) { console.error('[audit] Could not clear stale audits:', (err as Error).message?.slice(0, 200)); }
   reconnectWorkingTasks().catch(err => {

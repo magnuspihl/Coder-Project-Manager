@@ -9,6 +9,7 @@ import {
   type RateLimitUsage,
   type TokenCheck,
 } from '../api/client';
+import WebhooksPanel from './WebhooksPanel';
 
 /**
  * Manage the Claude subscription tokens CPM can hand to a task.
@@ -61,7 +62,13 @@ function UsageSummary({ limits }: { limits: Limits | undefined }) {
   );
 }
 
-export default function ClaudeAccountsModal({ onClose }: { onClose: () => void }) {
+/**
+ * The settings dialog. Every user manages their own Claude subscriptions here;
+ * administrators also get the deployment-wide outgoing webhooks tab (the server
+ * enforces that independently with requireAdmin).
+ */
+export default function ClaudeAccountsModal({ onClose, isAdmin = false }: { onClose: () => void; isAdmin?: boolean }) {
+  const [tab, setTab] = useState<'accounts' | 'webhooks'>('accounts');
   const [accounts, setAccounts] = useState<ClaudeAccount[]>([]);
   const [rateLimits, setRateLimits] = useState<Record<string, Limits>>({});
   const [loading, setLoading] = useState(true);
@@ -219,9 +226,13 @@ export default function ClaudeAccountsModal({ onClose }: { onClose: () => void }
       >
         <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200 dark:border-gray-800">
           <div>
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Claude subscriptions</h2>
+            <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+              {tab === 'webhooks' ? 'Outgoing webhooks' : 'Claude subscriptions'}
+            </h2>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-              Choose which subscription a task runs on, instead of using the workspace's own login.
+              {tab === 'webhooks'
+                ? 'Push task events to other systems instead of having them poll CPM.'
+                : "Choose which subscription a task runs on, instead of using the workspace's own login."}
             </p>
           </div>
           <button
@@ -235,6 +246,27 @@ export default function ClaudeAccountsModal({ onClose }: { onClose: () => void }
           </button>
         </div>
 
+        {isAdmin && (
+          <div className="flex gap-1 px-6 pt-3 border-b border-gray-200 dark:border-gray-800">
+            {([['accounts', 'Claude subscriptions'], ['webhooks', 'Webhooks']] as const).map(([key, label]) => (
+              <button
+                key={key}
+                onClick={() => setTab(key)}
+                className={`text-sm px-3 py-1.5 -mb-px border-b-2 transition-colors ${
+                  tab === key
+                    ? 'border-blue-600 text-gray-900 dark:text-gray-100'
+                    : 'border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {tab === 'webhooks' ? (
+          <div className="px-6 py-5"><WebhooksPanel /></div>
+        ) : (
         <div className="px-6 py-5 space-y-6">
           {error && (
             <div className="text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 rounded-lg px-3 py-2">
@@ -411,6 +443,7 @@ export default function ClaudeAccountsModal({ onClose }: { onClose: () => void }
             </form>
           </section>
         </div>
+        )}
       </div>
     </div>
   );

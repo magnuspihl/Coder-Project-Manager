@@ -1516,8 +1516,10 @@ export async function triggerManualReview(
   addMessage(task.id, 'system', remainingFiles
     ? `Review of the remaining files requested — launching the reviewer for: ${remainingFiles.join(', ')}.`
     : 'Manual review requested — launching the reviewer.', { kind: 'review_started' });
-  updateTaskStatus(task.id, 'working');
+  // Role before status, so the task.status_changed webhook for this → working
+  // transition reports the turn that is starting.
   setActiveTaskTurnRole(task.id, 'reviewer');
+  updateTaskStatus(task.id, 'working');
   launch(task, { manual: true, remainingFiles }).catch(err => failReviewerLaunch(task, err));
   return true;
 }
@@ -2867,8 +2869,10 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
       remoteCmd = accountAuth.prefix + remoteCmd;
     }
 
-    updateTaskStatus(task.id, 'working');
+    // Role before status, so the task.status_changed webhook for this → working
+    // transition reports the turn that is starting.
     setActiveTaskTurnRole(task.id, 'implementer');
+    updateTaskStatus(task.id, 'working');
     // A pending wake-up has now been consumed — by this very launch, or by the
     // user replying first. Either way it must not fire again: [WAKE] is armed
     // per turn and the agent re-emits it if it still needs one. Clearing here

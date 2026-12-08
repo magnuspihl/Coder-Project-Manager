@@ -33,6 +33,7 @@ Coder Project Manager is a central web app that:
 
 - [Visual Overview](./docs/OVERVIEW.md) — diagram-first tour: CPM vs Coder, how Claude is layered on, task queueing, and invited agents
 - [Technical Specification](./docs/SPEC.md) — full architecture, API design, data model, and implementation details
+- [Outgoing webhooks](./docs/SPEC.md#12-outgoing-webhooks) — signed task events (payloads, signature verification, ordering, retries) for systems that want to react instead of poll
 - [CLAUDE.md](./CLAUDE.md) — instructions for the Claude Code agent building this project
 
 ## Tech Stack

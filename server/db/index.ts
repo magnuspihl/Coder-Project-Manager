@@ -17,6 +17,14 @@ export const DB_PATH = process.env.DATABASE_PATH || join(__dirname, '../../data/
 
 let db: Database.Database;
 
+/**
+ * Task status changes made while opening the database (startup migrations), which
+ * run before services/tasks.ts — and with it the webhook emitter — can be used.
+ * services/webhooks.ts drains this at startup and emits task.status_changed for
+ * each, so every transition still produces exactly one event.
+ */
+export const startupStatusTransitions: Array<{ taskId: string; oldStatus: string; newStatus: string; failedReason: string | null }> = [];
+
 export function getDb(): Database.Database {
   if (!db) {
     db = new Database(DB_PATH);
@@ -377,15 +385,20 @@ export function getDb(): Database.Database {
     // Drop the one-working-per-workspace constraint — replaced by configurable max_concurrent
     db.exec("DROP INDEX IF EXISTS idx_tasks_one_working_per_workspace");
 
-    // Demote pre-upgrade working/awaiting_feedback tasks that have no worktree_path
-    db.exec(`
-      UPDATE tasks
-      SET status = 'failed',
-          failed_reason = 'Server upgraded to parallel execution. Please retry.'
-      WHERE status IN ('working', 'awaiting_feedback')
-        AND worktree_path IS NULL
-        AND deleted_at IS NULL
-    `);
+    // Demote pre-upgrade working/awaiting_feedback tasks that have no worktree_path.
+    // This runs before any service is loaded, so it cannot call updateTaskStatus
+    // (services/tasks.ts imports this module). It records what it changed instead,
+    // and the webhook dispatcher emits task.status_changed for each at startup —
+    // so no status transition escapes the webhook choke point.
+    const demoteWhere = `status IN ('working', 'awaiting_feedback') AND worktree_path IS NULL AND deleted_at IS NULL`;
+    const demoteReason = 'Server upgraded to parallel execution. Please retry.';
+    const demoted = db.prepare(`SELECT id, status FROM tasks WHERE ${demoteWhere}`).all() as Array<{ id: string; status: string }>;
+    if (demoted.length > 0) {
+      db.prepare(`UPDATE tasks SET status = 'failed', failed_reason = ? WHERE ${demoteWhere}`).run(demoteReason);
+      for (const t of demoted) {
+        startupStatusTransitions.push({ taskId: t.id, oldStatus: t.status, newStatus: 'failed', failedReason: demoteReason });
+      }
+    }
   }
 
   // Auto-review migrations

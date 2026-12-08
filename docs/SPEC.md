@@ -475,6 +475,17 @@ CREATE TABLE sessions (
 | `DELETE` | `/api/tasks/:taskId/wake` | Cancels a scheduled wake-up without replying |
 | `DELETE` | `/api/tasks/:taskId` | Cancels/deletes a task |
 
+### Outgoing webhooks (admin only — see §12)
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/webhooks` | Lists targets (secret never returned, only its last 4 chars) and the subscribable event types |
+| `POST` | `/api/webhooks` | Adds a target: `{ name, url, secret, enabled?, eventTypes?, workspaces? }` |
+| `PATCH` | `/api/webhooks/:id` | Updates any subset; a blank/omitted `secret` keeps the current one |
+| `DELETE` | `/api/webhooks/:id` | Removes the target and its delivery history |
+| `GET` | `/api/webhooks/:id/deliveries?limit=50` | Recent deliveries: event type, task, sequence, status, attempts, last status code, last error |
+| `POST` | `/api/webhooks/:id/test` | Sends a `webhook.test` event now and returns the first attempt's result |
+
 ### WebSocket
 
 | Path | Description |
@@ -566,7 +577,7 @@ The app is configured via environment variables:
 | `CPM_MIDJOURNEY_MCP_URLS` | No | Explicit per-user Midjourney bridge endpoint map (overrides the template). See below. |
 | `CPM_MESHY_API_KEY` | No | Shared Meshy API key applied to every user with no per-user override. See below. |
 | `CPM_MESHY_API_KEYS` | No | Explicit per-user Meshy API key map (overrides the shared key). See below. |
-| `CPM_ADMIN_USERS` | No | Comma-separated Coder usernames allowed to perform deployment-wide operations (currently `POST /api/workspaces/restart`). Defaults to `CODER_WORKSPACE_OWNER_NAME` — the owner of the workspace CPM runs in. With neither set, those routes fail closed. |
+| `CPM_ADMIN_USERS` | No | Comma-separated Coder usernames allowed to perform deployment-wide operations (currently `POST /api/workspaces/restart` and the outgoing webhook routes `/api/webhooks*`). Defaults to `CODER_WORKSPACE_OWNER_NAME` — the owner of the workspace CPM runs in. With neither set, those routes fail closed. |
 | `CPM_ALLOWED_ORIGINS` | No | Extra comma-separated origins allowed to make credentialed cross-origin calls, in addition to `APP_URL`. The browser app is same-origin (Vite proxies `/api` and `/auth`), so this is normally left unset. |
 | `CPM_CSP` | No | Content-Security-Policy header value. Unset means no CSP is sent — see below. |
 | `CPM_TRUST_PROXY` | No | Proxy hops to trust when resolving the client IP for rate limiting (default: 1, Coder's workspace-app proxy). |
@@ -832,3 +843,286 @@ Running via SSH ensures Claude operates in the workspace environment with full a
 - Includes session ID, cost, and tool usage metadata
 - Can be streamed line-by-line without buffering the full response
 - Easy to filter relevant events for the UI vs. storage
+
+---
+
+## 12. Outgoing Webhooks
+
+CPM pushes signed events about task state to admin-configured URLs, so other
+systems (e.g. an agent watching tasks) can react instead of polling. CPM knows
+nothing about the receivers: it emits generic, signed HTTP POSTs.
+Implementation: `server/services/webhooks.ts`; admin routes: `server/routes/webhooks.ts`;
+UI: Settings (gear) → **Webhooks** tab, visible to `CPM_ADMIN_USERS` only.
+
+### 12.1 Targets
+
+Each target has a name, a URL (`http:` or `https:` only), a signing **secret**
+(≥ 16 characters; encrypted at rest with AES-256-GCM via `services/secrets.ts`,
+write-only — the API and UI only ever show its last 4 characters), an
+**enabled** flag, an optional **event-type filter** (a list of the event types
+below; empty = all), and an optional **workspace filter** (workspace names,
+matched case-insensitively, or workspace ids; empty = all). Targets are
+deployment-wide: a target receives events for every user's tasks.
+
+Disabling a target marks its pending deliveries `failed` ("target disabled") so a
+re-enable does not replay a stale backlog; the dispatcher also settles any delivery still pending for a disabled target the same way. `webhook.test` events ignore filters; a test sent to a **disabled** target gets exactly one attempt (no retries) and is marked `delivered` or `failed` by it.
+
+### 12.2 Envelope and headers
+
+Every request is `POST <url>` with `Content-Type: application/json` and this body:
+
+```json
+{ "id": "<event UUID>", "type": "<event type>", "created_at": "<ISO 8601 UTC>", "data": { ... } }
+```
+
+| Header | Value |
+|---|---|
+| `X-CPM-Event` | The event type, e.g. `task.status_changed` |
+| `X-CPM-Delivery` | The event id (same as `id` in the body). Identical across retries **and** across targets — use it to de-duplicate |
+| `X-CPM-Signature` | `sha256=<lowercase hex HMAC-SHA256 of the raw request body, keyed with the target's secret>` |
+| `User-Agent` | `CPM-Webhooks/1` |
+
+The body bytes are fixed when the event is recorded, so every retry sends
+exactly the same bytes and the same signature.
+
+#### Verifying the signature
+
+Compute the HMAC over the **raw** body bytes as received — before any JSON
+parsing or re-serialisation — and compare in constant time:
+
+```ts
+import crypto from 'node:crypto';
+
+function verify(secret: string, rawBody: Buffer | string, header: string | undefined): boolean {
+  if (!header) return false;
+  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  const a = Buffer.from(header), b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+```
+
+```python
+import hmac, hashlib
+def verify(secret: str, raw_body: bytes, header: str | None) -> bool:
+    expected = "sha256=" + hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    return header is not None and hmac.compare_digest(header, expected)
+```
+
+Reject requests whose signature does not verify. `created_at` is inside the
+signed body; a receiver that wants replay protection can reject events older
+than its tolerance — but note retries legitimately arrive up to ~1 hour late.
+
+### 12.3 Ordering: `data.sequence`
+
+Every task event carries `data.sequence`: a per-task counter, starting at 1 and
+increasing by exactly 1 for each event recorded for that task (all types
+share one counter). It is allocated in the same transaction that records the
+event and persisted separately from the events, so it never repeats or restarts.
+
+CPM also **delivers in order**: for a given (target, task), event N+1 is not sent
+until event N has been delivered or has permanently failed. Receivers therefore
+normally see a task's events in sequence; a gap in `sequence` means an event
+failed permanently (or was filtered out by the target's event-type filter) and
+can be backfilled with the MCP tool `list_task_events` (§12.6). Events of
+different tasks are independent and may interleave.
+
+### 12.4 Event types and payloads
+
+Common `data` fields on every task event: `task_id`, `sequence`, `workspace_id`,
+`workspace_name`, `title`, `timestamp` (= the envelope's `created_at`).
+Payloads are metadata only: never the task prompt or any message content. The
+title is the task's display title (on `task.created` it is the immediate
+heuristic title — CPM refines it with an LLM shortly after, and later events
+carry the refined one).
+
+#### `task.created`
+
+Emitted once by `createTask`. `status` is always `queued`.
+
+```json
+{
+  "id": "6f1c1f3e-8a43-4d4b-9a7e-0c1d2b3a4f5e",
+  "type": "task.created",
+  "created_at": "2026-11-27T15:00:00.000Z",
+  "data": {
+    "task_id": "0b6d3f2a-1c2d-4e5f-8a9b-1c2d3e4f5a6b",
+    "sequence": 1,
+    "workspace_id": "c7b0e1d2-...",
+    "workspace_name": "agent-box",
+    "title": "Add outgoing webhooks",
+    "status": "queued",
+    "source": "api",
+    "auto_review": true,
+    "timestamp": "2026-11-27T15:00:00.000Z"
+  }
+}
+```
+
+`source` is how the task was created: `ui`, `api` (API token / MCP), `github` (issue watcher), or `null`.
+
+#### `task.status_changed`
+
+Emitted once for every transition of `tasks.status`. Setting the status a task
+already has is not a transition and emits nothing (e.g. the review loop hands
+from reviewer back to implementer while the task stays `working`). Statuses:
+`queued`, `working`, `awaiting_feedback`, `failed`, `completed`, `cancelled`.
+
+```json
+{
+  "id": "a3e5...",
+  "type": "task.status_changed",
+  "created_at": "2026-11-27T15:20:00.000Z",
+  "data": {
+    "task_id": "0b6d3f2a-1c2d-4e5f-8a9b-1c2d3e4f5a6b",
+    "sequence": 7,
+    "workspace_id": "c7b0e1d2-...",
+    "workspace_name": "agent-box",
+    "title": "Add outgoing webhooks",
+    "old_status": "working",
+    "new_status": "awaiting_feedback",
+    "active_turn_role": null,
+    "last_turn_role": "reviewer",
+    "last_turn_number": 4,
+    "last_turn_ended": true,
+    "failed_reason": null,
+    "review_loop_count": 1,
+    "timestamp": "2026-11-27T15:20:00.000Z"
+  }
+}
+```
+
+- `active_turn_role` — `tasks.active_turn_role` after the transition: on a
+  transition **to** `working` it is the turn that is starting (`implementer` or
+  `reviewer`); when leaving `working` it is normally `null`.
+- `last_turn_role` / `last_turn_number` / `last_turn_ended` — the most recent
+  recorded turn. On a transition **out of** `working` this is the turn that just
+  ended (implementer or reviewer). On a transition to `working` it is the
+  previous turn (the new implementer turn row is created just after). All three
+  are `null` before the task's first turn.
+- `failed_reason` — set only when `new_status` is `failed` (e.g. `spawn_error`,
+  `git_error`, `rate_limited:<unix resetsAt>`, or a free-text error); `null` otherwise.
+- `review_loop_count` — fix rounds the auto-review loop has spent.
+
+#### `task.review_finished`
+
+Emitted once when a reviewer turn ends — with a verdict, or without one
+(interrupted by the user, launch failure, no structured decision).
+
+```json
+{
+  "id": "d9c2...",
+  "type": "task.review_finished",
+  "created_at": "2026-11-27T15:19:59.000Z",
+  "data": {
+    "task_id": "0b6d3f2a-1c2d-4e5f-8a9b-1c2d3e4f5a6b",
+    "sequence": 6,
+    "workspace_id": "c7b0e1d2-...",
+    "workspace_name": "agent-box",
+    "title": "Add outgoing webhooks",
+    "turn_number": 4,
+    "review_outcome": "pass",
+    "review_mode": "proof",
+    "test_verified": true,
+    "passed": true,
+    "review_loop_count": 1,
+    "status": "working",
+    "timestamp": "2026-11-27T15:19:59.000Z"
+  }
+}
+```
+
+- `review_outcome` — `pass` | `fail` | `partial` (did not see all changed files —
+  not a pass) | `unverified` (tests could not run — not a pass) | `null` (the
+  turn ended without a verdict, e.g. interrupted).
+- `review_mode` — `proof` (findings had to be backed by failing tests) |
+  `opinion` (no test runner found) | `null` (ended before the mode was decided).
+- `test_verified` — `true` only for a `proof`-mode review with an outcome other than `unverified`.
+- `passed` — `true` only for a test-verified pass (`review_outcome = pass` and `review_mode = proof`).
+- `review_loop_count` — read when the turn closes, i.e. **before** this verdict's
+  own routing: a `fail` that sends the task back for another round shows the
+  count before that round is spent.
+- `status` — the task's status at that moment (usually still `working`; the
+  following `task.status_changed`, if any, tells you where it went).
+
+#### `task.deleted`
+
+Emitted once when a task is (soft-)deleted. `status` is the status it had.
+
+```json
+{
+  "id": "4b1e...",
+  "type": "task.deleted",
+  "created_at": "2026-11-27T16:00:00.000Z",
+  "data": {
+    "task_id": "0b6d3f2a-1c2d-4e5f-8a9b-1c2d3e4f5a6b",
+    "sequence": 9,
+    "workspace_id": "c7b0e1d2-...",
+    "workspace_name": "agent-box",
+    "title": "Add outgoing webhooks",
+    "status": "completed",
+    "timestamp": "2026-11-27T16:00:00.000Z"
+  }
+}
+```
+
+Deleting a working task emits `task.status_changed` (`working → cancelled`)
+first, then `task.deleted`. Restoring a deleted task emits nothing.
+
+#### `webhook.test`
+
+Sent only by the admin "Send test" button, to that one target, regardless of its filters. Has no `sequence`.
+
+```json
+{
+  "id": "e0f1...",
+  "type": "webhook.test",
+  "created_at": "2026-11-27T16:05:00.000Z",
+  "data": { "target_id": "…", "target_name": "agent-box", "sent_by": "magnus", "timestamp": "2026-11-27T16:05:00.000Z" }
+}
+```
+
+### 12.5 Delivery, retries and the outbox
+
+- **Asynchronous.** Emitting an event is one SQLite transaction (append to
+  `webhook_events`, one `webhook_deliveries` row per matching enabled target)
+  wrapped so that it never throws into the caller; no network I/O happens
+  inside a state change. A background dispatcher sends deliveries (kicked
+  immediately on emit, plus a 15 s sweep).
+- **Success** is any 2xx response. Redirects are not followed (a 3xx counts as a failure).
+- **Timeout:** 10 s per request.
+- **Retries:** non-2xx responses and network errors are retried with exponential
+  backoff — 6 attempts in total, waiting 2, 4, 8, 16 and 32 minutes between them
+  (the last attempt is ~62 minutes after the first). After the 6th failure the
+  delivery is marked `failed` and never retried.
+- **Persistence:** the outbox lives in the database (`webhook_deliveries`, with
+  `attempts` and `next_attempt_at`), so pending deliveries survive a CPM restart
+  and are picked up when the dispatcher starts.
+- **At-least-once:** a crash mid-request can resend an event; de-duplicate on `X-CPM-Delivery`.
+- **Retention:** events are kept 30 days (then pruned once none of their
+  deliveries is still pending). The per-task sequence counter is never pruned.
+- **Logging:** failures are logged by delivery id and event type; URLs and secrets are never logged.
+
+### 12.6 Catch-up over MCP
+
+`list_task_events(task_id, since_sequence?, limit?)` returns the recorded events
+of one of the caller's own tasks, oldest first, in exactly the envelope format
+above, plus `last_sequence`. Pass the last `sequence` you processed to get only
+newer events. Recorded regardless of whether any target exists or matched.
+
+### 12.7 Where events are emitted
+
+All status writes go through `updateTaskStatus` in `server/services/tasks.ts`
+(the single choke point — a test scans the server source to keep it that way).
+`createTask`'s `INSERT` emits `task.created`; `deleteTask` emits `task.deleted`;
+`completeTaskTurn` emits `task.review_finished` the first time it closes a
+reviewer turn. The one startup migration that demotes pre-worktree tasks to
+`failed` cannot call the service (it runs while the database opens), so it
+records what it changed in `startupStatusTransitions` and the dispatcher emits
+those at startup.
+
+### 12.8 Tables
+
+`webhook_targets`, `webhook_events` (`pos` = global order, `seq` = per-task
+sequence, `body` = the exact JSON sent), `webhook_task_seq` (last sequence per
+task), `webhook_deliveries` (the outbox). All created by `schema.sql`
+(`CREATE TABLE IF NOT EXISTS`); no data migration is needed.
