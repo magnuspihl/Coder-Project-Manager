@@ -441,3 +441,65 @@ CREATE TABLE IF NOT EXISTS task_audits (
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_audits_task ON task_audits(task_id, started_at);
+
+-- Outgoing webhooks (services/webhooks.ts; payloads documented in docs/SPEC.md §12).
+-- Targets are deployment-wide and admin-managed. The HMAC signing secret is
+-- encrypted at rest with services/secrets.ts, like claude_accounts.token_enc.
+CREATE TABLE IF NOT EXISTS webhook_targets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  secret_enc TEXT NOT NULL,
+  secret_hint TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  -- JSON array of event types to send; NULL = every type.
+  event_types TEXT,
+  -- JSON array of workspace names or ids; NULL = every workspace.
+  workspaces TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Every emitted event, whether or not any target wants it, so a receiver that
+-- was down can catch up (MCP list_task_events). `pos` is the global emission
+-- order; `seq` is the per-task sequence number carried in the payload.
+CREATE TABLE IF NOT EXISTS webhook_events (
+  pos INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  type TEXT NOT NULL,
+  task_id TEXT,
+  seq INTEGER,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_events_task ON webhook_events(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_webhook_events_created ON webhook_events(created_at);
+
+-- Last per-task sequence number handed out. Separate from webhook_events so
+-- pruning old events never makes a task's sequence restart.
+CREATE TABLE IF NOT EXISTS webhook_task_seq (
+  task_id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL
+);
+
+-- The outbox: one row per (event, target). Survives restarts; the dispatcher
+-- picks up whatever is still 'pending'.
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id TEXT PRIMARY KEY,
+  event_id TEXT NOT NULL REFERENCES webhook_events(id) ON DELETE CASCADE,
+  target_id TEXT NOT NULL REFERENCES webhook_targets(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'pending',   -- pending | delivered | failed
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_status_code INTEGER,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  delivered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_target ON webhook_deliveries(target_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_event ON webhook_deliveries(event_id);

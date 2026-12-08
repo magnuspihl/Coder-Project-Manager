@@ -54,7 +54,7 @@ export default function Layout({
           <button
             onClick={() => setShowSettings(true)}
             className="p-1.5 rounded-md text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
-            title="Claude subscriptions"
+            title={isAdmin ? 'Settings: Claude subscriptions, webhooks' : 'Claude subscriptions'}
             aria-label="Settings"
           >
             <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
@@ -114,7 +114,7 @@ export default function Layout({
         </div>
       </header>
       <main className="flex-1 px-6 py-6 overflow-hidden flex flex-col">{children}</main>
-      {showSettings && <ClaudeAccountsModal onClose={() => setShowSettings(false)} />}
+      {showSettings && <ClaudeAccountsModal isAdmin={isAdmin} onClose={() => setShowSettings(false)} />}
     </div>
   );
 }

@@ -453,6 +453,71 @@ export interface TokenCheck {
 export const verifyClaudeAccount = (id: string) =>
   request<TokenCheck>(`/api/claude-accounts/${id}/verify`, { method: 'POST' });
 
+// ─── Outgoing webhooks (admin) ──────────────────────────────────────────────
+
+export type WebhookEventType = 'task.created' | 'task.status_changed' | 'task.review_finished' | 'task.deleted';
+
+export interface WebhookTarget {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  /** null = every event type. */
+  eventTypes: WebhookEventType[] | null;
+  /** Workspace names or ids; null = every workspace. */
+  workspaces: string[] | null;
+  /** Last 4 characters of the signing secret — the secret itself is never returned. */
+  secretHint: string;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+  counts: { pending: number; delivered: number; failed: number };
+}
+
+export interface WebhookDelivery {
+  id: string;
+  eventId: string;
+  eventType: string;
+  taskId: string | null;
+  taskTitle: string | null;
+  sequence: number | null;
+  status: 'pending' | 'delivered' | 'failed';
+  attempts: number;
+  lastStatusCode: number | null;
+  lastError: string | null;
+  nextAttemptAt: string | null;
+  createdAt: string;
+  deliveredAt: string | null;
+}
+
+export interface WebhookInput {
+  name?: string;
+  url?: string;
+  /** Write-only. Omit or leave blank on update to keep the current secret. */
+  secret?: string;
+  enabled?: boolean;
+  eventTypes?: WebhookEventType[] | null;
+  workspaces?: string[] | null;
+}
+
+export const getWebhooks = () =>
+  request<{ targets: WebhookTarget[]; eventTypes: WebhookEventType[]; minSecretLength: number }>('/api/webhooks');
+
+export const createWebhook = (input: WebhookInput) =>
+  request<{ target: WebhookTarget }>('/api/webhooks', { method: 'POST', body: JSON.stringify(input) });
+
+export const updateWebhook = (id: string, patch: WebhookInput) =>
+  request<{ target: WebhookTarget }>(`/api/webhooks/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+
+export const deleteWebhook = (id: string) =>
+  request<{ ok: true }>(`/api/webhooks/${id}`, { method: 'DELETE' });
+
+export const getWebhookDeliveries = (id: string, limit = 50) =>
+  request<{ deliveries: WebhookDelivery[] }>(`/api/webhooks/${id}/deliveries?limit=${limit}`);
+
+export const sendWebhookTest = (id: string) =>
+  request<{ delivery: WebhookDelivery }>(`/api/webhooks/${id}/test`, { method: 'POST' });
+
 export const setTaskClaudeAccount = (taskId: string, claudeAccountId: string | null) =>
   request<{ task: Task }>(`/api/tasks/${taskId}`, {
     method: 'PUT',

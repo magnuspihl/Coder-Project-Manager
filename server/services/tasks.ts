@@ -3,6 +3,7 @@ import { v4 as uuid } from 'uuid';
 import { execFile } from 'child_process';
 import { getDefaultAccountId } from './claude-accounts.js';
 import { linkAttachmentsToTask } from '../routes/uploads.js';
+import { emitTaskStatusChanged, emitTaskCreated, emitTaskDeleted, emitReviewFinished } from './webhooks.js';
 import { REVIEW_FIX_REPLY_PREFIX, isFixRequestText, resolveMessageTag, type MessageKind, type MessageMeta } from './message-kinds.js';
 
 export interface Task {
@@ -540,12 +541,20 @@ export function createTask(params: {
   // issue-backed tasks, whose title is the issue's.
   if (!params.issue) generateTitleAsync(id, params.prompt);
 
+  emitTaskCreated(id);
   return getTask(id)!;
 }
 
+/**
+ * The ONLY place tasks.status is written (besides createTask's INSERT and one
+ * startup migration that reports through startupStatusTransitions). Every real
+ * transition emits exactly one `task.status_changed` webhook event; setting the
+ * status a task already has is not a transition and emits nothing.
+ */
 export function updateTaskStatus(taskId: string, status: string, failedReason?: string): void {
   const db = getDb();
   const now = new Date().toISOString();
+  const before = db.prepare('SELECT status FROM tasks WHERE id = ?').get(taskId) as { status: string } | undefined;
   if (status === 'completed') {
     db.prepare('UPDATE tasks SET status = ?, updated_at = ?, completed_at = ? WHERE id = ?').run(
       status, now, now, taskId
@@ -559,6 +568,7 @@ export function updateTaskStatus(taskId: string, status: string, failedReason?: 
   } else {
     db.prepare('UPDATE tasks SET status = ?, failed_reason = NULL, updated_at = ? WHERE id = ?').run(status, now, taskId);
   }
+  if (before && before.status !== status) emitTaskStatusChanged(taskId, before.status, status);
 }
 
 export function updateTaskPosition(taskId: string, newPosition: number): void {
@@ -635,7 +645,9 @@ export function setTaskAutoReview(taskId: string, enabled: boolean): void {
 
 export function deleteTask(taskId: string): void {
   const db = getDb();
+  const before = db.prepare('SELECT deleted_at FROM tasks WHERE id = ?').get(taskId) as { deleted_at: string | null } | undefined;
   db.prepare('UPDATE tasks SET deleted_at = ? WHERE id = ?').run(new Date().toISOString(), taskId);
+  if (before && !before.deleted_at) emitTaskDeleted(taskId);
 }
 
 export function restoreTask(taskId: string): void {
@@ -677,9 +689,13 @@ export function getLatestTaskTurn(taskId: string): TaskTurn | undefined {
 export function completeTaskTurn(turnId: string, outcome?: ReviewTurnOutcome, summary?: string, issues?: string[]): void {
   const db = getDb();
   const now = new Date().toISOString();
+  const before = db.prepare('SELECT role, completed_at FROM task_turns WHERE id = ?').get(turnId) as { role: string; completed_at: string | null } | undefined;
   db.prepare(
     'UPDATE task_turns SET completed_at = ?, review_outcome = ?, review_summary = ?, review_issues = ? WHERE id = ?'
   ).run(now, outcome ?? null, summary ?? null, issues ? JSON.stringify(issues) : null, turnId);
+  // A reviewer turn ends exactly once: re-finalizing an already-closed turn
+  // updates its verdict but is not a second "review finished".
+  if (before?.role === 'reviewer' && !before.completed_at) emitReviewFinished(turnId);
 }
 
 /**
