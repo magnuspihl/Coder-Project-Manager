@@ -922,6 +922,11 @@ export const cancelTaskWake = (taskId: string) =>
 export const deleteTask = (taskId: string) =>
   request<{ ok: boolean; taskId: string }>(`/api/tasks/${taskId}`, { method: 'DELETE' });
 
+/** Delete all of the caller's completed tasks in a workspace in one request. */
+export const deleteCompletedTasks = (workspaceId: string) =>
+  request<{ ok: boolean; deleted: number; taskIds: string[] }>(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/tasks/completed`, { method: 'DELETE' });
+
 export const restoreTask = (taskId: string) =>
   request<{ ok: boolean; task: Task }>(`/api/tasks/${taskId}/restore`, { method: 'POST' });
 

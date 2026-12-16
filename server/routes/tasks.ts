@@ -12,6 +12,7 @@ import {
   updateTaskPosition,
   updateTaskTitle,
   deleteTask,
+  deleteCompletedTasks,
   restoreTask,
   addMessage,
   getMessages,
@@ -59,7 +60,7 @@ import { processQueue, cancelTask, interruptTask, getTaskActivity, getRateLimitI
 import { MAX_LOG_LINES } from '../services/preview.js';
 import { getWorkspace, CoderAuthError } from '../services/coder.js';
 import { deleteSession, refreshAccessToken } from '../services/sessions.js';
-import { handleTaskCompletionGit, handleTaskReopenGit, checkoutTaskBranch, removeTaskWorktree, rollbackTaskToCheckpoint } from '../services/git.js';
+import { handleTaskCompletionGit, handleTaskReopenGit, checkoutTaskBranch, removeTaskWorktree, isWorkspaceRunning, rollbackTaskToCheckpoint } from '../services/git.js';
 import {
   resolveWorkspaceRepo, getIssueDetail, buildIssuePrompt, GitHubError,
   closeIssueForCompletedTask, reopenIssueForTask, applyIssueProgressLabel, clearIssueProgressLabel,
@@ -103,8 +104,35 @@ router.get('/workspaces/:workspaceId/tasks', requireAuth, (req: Request, res: Re
   res.json({ tasks });
 });
 
+// Delete all of the caller's completed tasks in a workspace (soft delete).
+// One transaction marks them all deleted and the response goes out right away;
+// worktree removal then runs in the background, one task at a time, so N
+// deletions cost one HTTP round-trip instead of N. Completed tasks already
+// released their ports and issue labels at completion, and never hold a queue
+// slot, so — unlike single delete — there is no port cleanup or queue advance
+// to do (port cleanup would even be harmful: the range may be reallocated).
+// Anything that fails here is swept later by the worktree reconciler.
+router.delete('/workspaces/:workspaceId/tasks/completed', requireAuth, (req: Request, res: Response) => {
+  const deleted = deleteCompletedTasks(req.params.workspaceId, req.user!.id);
+  res.json({ ok: true, deleted: deleted.length, taskIds: deleted.map(t => t.id) });
+
+  const withWorktrees = deleted.filter(t => t.worktree_path);
+  if (withWorktrees.length === 0) return;
+  runInBackground(`bulk-delete-cleanup ${req.params.workspaceId}`, async () => {
+    // `coder ssh` auto-starts a stopped workspace; tidying up must never be the
+    // reason one comes up. The reconciler cleans these once it's running again.
+    const { workspace_name, user_id } = withWorktrees[0];
+    if (!(await isWorkspaceRunning(workspace_name, user_id))) return;
+    for (const t of withWorktrees) {
+      const fresh = getTask(t.id);
+      if (!fresh?.deleted_at) continue; // restored in the meantime — keep its worktree
+      await removeTaskWorktree(fresh).catch(() => {});
+    }
+  });
+});
+
 // Create a new task
-router.post('/workspaces/:workspaceId/tasks', requireAuth, async (req: Request, res: Response) => {
+router.post('/workspaces/:workspaceId/tasks',requireAuth, async (req: Request, res: Response) => {
   const { prompt, model, claudeAccountId, caveman, attachmentIds, autoReview, issueNumber, includeIssueComments } = req.body;
 
   // An issue-backed task must name a valid issue before anything else happens.

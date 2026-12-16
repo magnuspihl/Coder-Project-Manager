@@ -906,7 +906,7 @@ const reconcileAttempts = new Map<string, number>();
  * `coder ssh`, never starts it)? The workspace CPM itself runs in always is.
  * Any doubt — no token, failed lookup, deleted workspace — answers false.
  */
-async function isWorkspaceRunning(workspaceName: string, userId: string | null): Promise<boolean> {
+export async function isWorkspaceRunning(workspaceName: string, userId: string | null): Promise<boolean> {
   if (isLocalWorkspace(workspaceName)) return true;
   let token: string | null = null;
   if (userId) token = await getValidCoderTokenForUser(userId).catch(() => null);

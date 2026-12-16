@@ -650,6 +650,28 @@ export function deleteTask(taskId: string): void {
   if (before && !before.deleted_at) emitTaskDeleted(taskId);
 }
 
+/**
+ * Soft-delete every completed task the user owns in a workspace, in one
+ * transaction. Returns the tasks that were deleted, as they were just before,
+ * so the caller can clean up their worktrees. Only `completed` counts: a
+ * failed or cancelled task may still be retried, and anything live is still
+ * in use. Scoped by user, because tasks are per-user.
+ */
+export function deleteCompletedTasks(workspaceId: string, userId: string): Task[] {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const tasks = db.transaction(() => {
+    const rows = db.prepare(
+      "SELECT * FROM tasks WHERE workspace_id = ? AND user_id = ? AND status = 'completed' AND deleted_at IS NULL"
+    ).all(workspaceId, userId) as Task[];
+    const mark = db.prepare('UPDATE tasks SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL');
+    for (const t of rows) mark.run(now, t.id);
+    return rows;
+  })();
+  for (const t of tasks) emitTaskDeleted(t.id);
+  return tasks;
+}
+
 export function restoreTask(taskId: string): void {
   const db = getDb();
   db.prepare('UPDATE tasks SET deleted_at = NULL WHERE id = ?').run(taskId);
