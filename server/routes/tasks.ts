@@ -55,7 +55,7 @@ import { findingById, findingTaskPrompt } from '../services/audit-report.js';
 import { formatFindingForImplementer, PROOF_INSTRUCTIONS } from '../services/review-proof.js';
 import { sendFindingsToImplementer } from '../services/fix-send.js';
 import { buildFixRequestText, REVIEW_FIX_REPLY_PREFIX } from '../services/message-kinds.js';
-import { processQueue, cancelTask, interruptTask, getTaskActivity, getRateLimitInfo, getTaskStreamLog, getTaskStreamLogAfter, launchTaskParticipant, isTaskParticipantRunning, getTaskParticipantActivity, stopTaskParticipant, cleanupPortRange, triggerTaskHostCatchUp, triggerTaskParticipantCatchUp, withWorkspaceLock, triggerManualReview, triggerManualAudit, wakeTaskNow, startFullVerification, FINDING_REPORT_FORMAT, requestPreviewRestart, getPreviewLog } from '../services/claude.js';
+import { processQueue, cancelTask, interruptTask, getTaskActivity, getRateLimitInfo, getTaskStreamLog, getTaskStreamLogAfter, launchTaskParticipant, isTaskParticipantRunning, getTaskParticipantActivity, stopTaskParticipant, endTaskCleanup, triggerTaskHostCatchUp, triggerTaskParticipantCatchUp, withWorkspaceLock, triggerManualReview, triggerManualAudit, wakeTaskNow, startFullVerification, FINDING_REPORT_FORMAT, requestPreviewRestart, getPreviewLog } from '../services/claude.js';
 import { MAX_LOG_LINES } from '../services/preview.js';
 import { getWorkspace, CoderAuthError } from '../services/coder.js';
 import { deleteSession, refreshAccessToken } from '../services/sessions.js';
@@ -664,7 +664,7 @@ router.post('/tasks/:taskId/complete', requireAuth, async (req: Request, res: Re
       // Close the GitHub issue this task was created from, if any. No-op for
       // every other task, and never fatal — see closeIssueForCompletedTask.
       await closeIssueForCompletedTask(task.id);
-      await cleanupPortRange(task).catch(() => {});
+      await endTaskCleanup(task).catch(() => {});
       await processQueue(task.workspace_id);
     });
   }
@@ -1107,7 +1107,7 @@ router.post('/tasks/:taskId/cancel', requireAuth, async (req: Request, res: Resp
   // worktree is kept so the task can be retried/resumed later; worktrees are
   // removed only on deletion.
   runInBackground(`cancel-cleanup ${task.id}`, async () => {
-    await cleanupPortRange(task).catch(() => {});
+    await endTaskCleanup(task).catch(() => {});
     await processQueue(task.workspace_id);
   });
 });
@@ -1144,7 +1144,7 @@ router.delete('/tasks/:taskId', requireAuth, async (req: Request, res: Response)
     await clearIssueProgressLabel(task.id).catch(() => {});
     // Shut down preview servers first, then remove the worktree — a running
     // server holding the worktree open would otherwise block its removal.
-    await cleanupPortRange(task).catch(() => {});
+    await endTaskCleanup(task).catch(() => {});
     if (task.worktree_path) {
       // Skip if the user hit Undo while cleanup was in flight — a restored
       // task keeps its worktree (the reconciler ignores non-deleted tasks).

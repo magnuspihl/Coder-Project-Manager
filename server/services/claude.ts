@@ -39,6 +39,7 @@ import { describeRunCommand, describeRunner, parseTestProfile, type TestProfile 
 import { explainTestProfile, resolveTestProfile, resolveTestObligation, getStoredTestProfile, setStoredTestProfile } from './test-profile.js';
 import { buildTestingPrompt, extractNoTests, extractTestProfile } from './implementer-markers.js';
 import { buildVerification, summariseVerification, reviewerTestLines, withBudget, type VerificationIO, type VerificationLevel, type VerificationSummary } from './verification.js';
+import { reapTaskWorktree, sweepFinishedTaskWorktrees } from './worktree-reaper.js';
 import { buildPreviewStopCommand, previewAutoInstalls, proxyUriForWorkspace, readPreviewLog, recheckAllPreviews, restartTaskPreview, type PreviewExec } from './preview.js';
 import { getWorkspaceRunState } from './workspace-status.js';
 
@@ -433,6 +434,31 @@ export function runPreviewWatchdogSweep(): Promise<void> {
 /** Last lines of the task's preview log, read from its workspace. */
 export function getPreviewLog(task: Task, lines: number): Promise<string> {
   return readPreviewLog(task.id, previewExecFor(task), lines);
+}
+
+/**
+ * A task has ended for good (completed, cancelled or deleted): stop EVERYTHING
+ * still running inside its worktree — the CPM preview, servers and watchers the
+ * agent started itself, leftover test runners, and their children — then
+ * release its ports. Never called at the end of a turn: previews must survive
+ * between turns so the user can look at them. Failed tasks keep the older,
+ * narrower cleanupPortRange (they can be retried in place).
+ */
+export async function endTaskCleanup(task: Task): Promise<void> {
+  await reapTaskWorktree(task, previewExecFor(task)).catch(() => 0);
+  await cleanupPortRange(task);
+}
+
+/**
+ * Startup sweep: stop processes left inside the worktrees of tasks that are
+ * already completed, cancelled or deleted (orphans from before endTaskCleanup
+ * existed, or from a crash mid-cleanup). Skips workspaces that are not running.
+ */
+export function sweepOrphanedWorktreeProcesses(): Promise<number> {
+  return sweepFinishedTaskWorktrees(
+    task => previewExecFor(task),
+    task => getWorkspaceRunState(task.workspace_name, task.user_id),
+  );
 }
 
 export async function cleanupPortRange(task: Task): Promise<void> {
@@ -963,15 +989,26 @@ export function buildCoderUrlGuidance(
     'changes, config changes, refactors, or other non-visual work. This project runs inside a Coder workspace, ' +
     'so use Coder-routed URLs (not localhost).';
 
-  // CPM, not the agent, runs the preview: agents that started servers
-  // themselves kept hanging their own turn waiting on (or polling) them.
+  // Each kind of server has exactly one owner. The old rule ("NEVER start
+  // servers") contradicted the Coder template's "make sure the dev server is
+  // running", and agents that started servers anyway leaked them: nothing
+  // stopped them, and a workspace piled up ~10 Vite servers.
+  const previewUrl = proxyUriForTask && portStart !== null ? proxyUriForTask.replace('{{port}}', String(portStart)) : null;
   const serverRule =
-    '\n\nCPM STARTS THE PREVIEW, NOT YOU: when your turn ends, CPM (re)starts this task\'s preview server ' +
-    'automatically' + (portStart !== null ? ` on $PORT (${portStart})` : '') + ', in this working directory, ' +
-    'using the workspace\'s preview command (by default `npm run dev` when package.json has a "dev" script). ' +
-    'NEVER start servers or other long-running processes yourself — not in the foreground, not in the background, ' +
-    'not with nohup/setsid. Verify your work with commands that terminate: typecheck, build, tests. If the preview ' +
-    'needs a different command or environment to work, say so in your report instead of starting it yourself.';
+    '\n\nDEV SERVERS — each one has exactly one owner:\n' +
+    '- The workspace\'s MAIN dev server (main checkout, usually ports 3000/5173/8080) belongs to the workspace ' +
+    'template. Leave it alone: do not stop, restart or reconfigure it. It is not forbidden or broken — just not yours.\n' +
+    '- THIS TASK\'S PREVIEW belongs to CPM. CPM (re)starts it automatically at the end of every turn' +
+    (portStart !== null ? `, on $PORT (${portStart})` : '') + ', in this working directory, using the workspace\'s ' +
+    'preview command (by default `npm run dev` when package.json has a "dev" script). It keeps running between ' +
+    'turns so the user can look at it.' +
+    (previewUrl ? ` Its URL is ${previewUrl} — use it to check your own work, and give it to the user whenever they ask to see something.` : '') +
+    '\n- Do NOT start extra dev servers or watchers in this task worktree (no second `vite`/`npm run dev`, ' +
+    'not on a random port, not with nohup/setsid/&). Anything you leave running there lives until the task ends ' +
+    'and then gets killed. If the preview looks stale or broken, fix the cause and finish your turn — CPM ' +
+    'restarts the preview at turn end (the user can also press "Restart preview" on the task). If it needs a ' +
+    'different command or environment to work, say so in your report instead of starting a server yourself.\n' +
+    '- Short-lived processes are fine: tests, typecheck, builds and one-off scripts that run to completion.';
 
   const portRule = portStart !== null
     ? ` This task has ports ${portStart}–${portEnd} reserved for it ($PORT is ${portStart}, $CPM_PORT_RANGE is ` +
@@ -2426,7 +2463,7 @@ export async function processQueue(workspaceId: string): Promise<void> {
           await closeIssueForCompletedTask(pending.id).catch(() => {});
           // Free the port range (shuts down the task's preview server). The worktree
           // is kept until the task is deleted.
-          await cleanupPortRange(pending).catch(() => {});
+          await endTaskCleanup(pending).catch(() => {});
         } else {
           // allowed === false: intentional block (e.g. remote-disabled with uncommitted changes)
           // Leave the task in its current state so the user can complete manually.

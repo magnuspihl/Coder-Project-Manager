@@ -19,7 +19,7 @@ import { handleMcpRequest, handleMcpMethodNotAllowed } from './mcp/index.js';
 // Initialize database on import
 import './db/index.js';
 import { abandonRunningAudits } from './services/audits.js';
-import { reconnectWorkingTasks, startRateLimitRetryPoller, startWakePoller, startPreviewWatchdog } from './services/claude.js';
+import { reconnectWorkingTasks, startRateLimitRetryPoller, startWakePoller, startPreviewWatchdog, sweepOrphanedWorktreeProcesses } from './services/claude.js';
 import { startWorktreeReconciler } from './services/git.js';
 import { startPortJanitor } from './services/port-janitor.js';
 import { startIssueWatchPoller } from './services/github-issue-watcher.js';
@@ -93,6 +93,10 @@ app.listen(PORT, '0.0.0.0', () => {
   startPortJanitor();
   // Re-probe running task previews so a dead link stops showing as running.
   startPreviewWatchdog();
+  // Stop processes still running inside worktrees of tasks that are already
+  // completed, cancelled or deleted (orphans from before cleanup existed, or
+  // from a crash). Running tasks' worktrees are never touched.
+  sweepOrphanedWorktreeProcesses().catch(err => console.error('[worktree-reaper] startup sweep failed:', (err as Error).message?.slice(0, 200)));
   // Turn GitHub issues labeled for pickup (per-workspace opt-in) into tasks.
   startIssueWatchPoller();
 });

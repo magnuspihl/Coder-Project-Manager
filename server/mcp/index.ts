@@ -32,7 +32,7 @@ import {
   interruptTask,
   isTaskParticipantRunning,
   stopTaskParticipant,
-  cleanupPortRange,
+  endTaskCleanup,
   withWorkspaceLock,
   triggerManualReview, triggerManualAudit,
   getTaskBranchDiff,
@@ -465,7 +465,7 @@ function buildServer(ctx: AuthCtx): McpServer {
         // Outside the lock — processQueue re-acquires it. Backgrounded: the
         // task is already marked completed.
         runInBackground(`complete-cleanup ${task.id}`, async () => {
-          await cleanupPortRange(task).catch(() => {});
+          await endTaskCleanup(task).catch(() => {});
           await processQueue(task.workspace_id);
         });
       }
@@ -606,7 +606,7 @@ function buildServer(ctx: AuthCtx): McpServer {
       // queue in the background — mirrors the REST cancel route. The worktree
       // is kept so the task can be retried; worktrees are removed on deletion.
       runInBackground(`cancel-cleanup ${task.id}`, async () => {
-        await cleanupPortRange(task).catch(() => {});
+        await endTaskCleanup(task).catch(() => {});
         await processQueue(task.workspace_id);
       });
       return jsonResult({ ok: true, task: getTask(task.id) });
@@ -636,7 +636,7 @@ function buildServer(ctx: AuthCtx): McpServer {
       runInBackground(`delete-cleanup ${task.id}`, async () => {
         // Shut down preview servers first, then remove the worktree — a running
         // server holding the worktree open would otherwise block its removal.
-        await cleanupPortRange(task).catch(() => {});
+        await endTaskCleanup(task).catch(() => {});
         if (task.worktree_path) {
           // Skip if the task was restored while cleanup was in flight — a
           // restored task keeps its worktree.

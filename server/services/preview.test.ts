@@ -866,14 +866,25 @@ test('explains where the app went when the log shows another port, and stays qui
 // Agent guidance
 // ---------------------------------------------------------------------------
 
-test('the agent is told CPM starts the preview and never to start servers itself, and still gets the URL', () => {
+test('the agent is told who owns each kind of dev server, and still gets the preview URL', () => {
   if (loadError) return;
   const g = C.buildCoderUrlGuidance('remote-ws', 'https://{{port}}--main--remote-ws--magnus.coder.test', 47010, 47019);
-  assert.match(g, /CPM \(re\)starts this task's preview server automatically on \$PORT \(47010\)/);
-  assert.match(g, /NEVER start servers or other long-running processes yourself/);
-  assert.match(g, /typecheck, build, tests/);
-  assert.match(g, /https:\/\/47010--main--remote-ws--magnus\.coder\.test/);
-  assert.doesNotMatch(g, /Bind any dev\/preview server you start/);
-  // Even with no way to build a URL, the rule is still given.
-  assert.match(C.buildCoderUrlGuidance('remote-ws', '', null, null), /NEVER start servers/);
+  // Main dev server: the template's, left alone but not forbidden.
+  assert.match(g, /MAIN dev server \(main checkout, usually ports 3000\/5173\/8080\) belongs to the workspace template/);
+  assert.match(g, /not forbidden or broken/);
+  // The task's preview: CPM's, on the reserved port, URL given, for checking work.
+  assert.match(g, /PREVIEW belongs to CPM/);
+  assert.match(g, /on \$PORT \(47010\)/);
+  assert.match(g, /Its URL is https:\/\/47010--main--remote-ws--magnus\.coder\.test/);
+  assert.match(g, /use it to check your own work/);
+  // No extra servers; restart mechanism is the turn end / button; short-lived is fine.
+  assert.match(g, /Do NOT start extra dev servers/);
+  assert.match(g, /restarts the preview at turn end/);
+  assert.match(g, /Short-lived processes are fine/);
+  // The old contradiction is gone.
+  assert.doesNotMatch(g, /NEVER start servers or other long-running processes/);
+  // Even with no way to build a URL, ownership is still spelled out.
+  const bare = C.buildCoderUrlGuidance('remote-ws', '', null, null);
+  assert.match(bare, /Do NOT start extra dev servers/);
+  assert.doesNotMatch(bare, /Its URL is/);
 });
