@@ -10,6 +10,7 @@ import {
   interruptTask,
   cancelTask,
   deleteTask,
+  deleteCompletedTasks,
   restoreTask,
   createTask,
   getModels,
@@ -811,14 +812,50 @@ export default function WorkspacesPage() {
     await loadData();
   };
 
+  // Drop tasks from the board right away instead of waiting for loadData(),
+  // whose workspace listing goes through the Coder API and is the slow part of
+  // a delete. Forgetting the cached JSON makes the next loadData() always
+  // re-apply the server's view, so a failed delete puts the task back.
+  const dropTasksLocally = (taskIds: string[]) => {
+    const gone = new Set(taskIds);
+    delete lastJsonRef.current.tasksByWorkspace;
+    setTasksByWorkspace(prev => {
+      const next: Record<string, Task[]> = {};
+      for (const [wsId, tasks] of Object.entries(prev)) next[wsId] = tasks.filter(t => !gone.has(t.id));
+      return next;
+    });
+  };
+
   const handleDelete = async (e: React.MouseEvent, taskId: string) => {
     e.preventDefault();
     e.stopPropagation();
-    await deleteTask(taskId);
-    setDeletedTaskId(taskId);
-    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-    undoTimerRef.current = setTimeout(() => setDeletedTaskId(null), 8000);
-    await loadData();
+    dropTasksLocally([taskId]);
+    try {
+      await deleteTask(taskId);
+      setDeletedTaskId(taskId);
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = setTimeout(() => setDeletedTaskId(null), 8000);
+    } catch (err) {
+      alert(`Failed to delete task: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    void loadData();
+  };
+
+  const [bulkDeleting, setBulkDeleting] = useState<Record<string, boolean>>({});
+  const handleDeleteCompleted = async (workspaceId: string, count: number) => {
+    if (count === 0) return;
+    if (!confirm(`Delete ${count} completed task${count === 1 ? '' : 's'} in this workspace? This cannot be undone from here.`)) return;
+    const ids = (tasksByWorkspace[workspaceId] || []).filter(t => t.status === 'completed').map(t => t.id);
+    setBulkDeleting(prev => ({ ...prev, [workspaceId]: true }));
+    dropTasksLocally(ids);
+    try {
+      await deleteCompletedTasks(workspaceId);
+    } catch (err) {
+      alert(`Failed to delete completed tasks: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBulkDeleting(prev => ({ ...prev, [workspaceId]: false }));
+    }
+    void loadData();
   };
 
   const handleUndo = async () => {
@@ -1685,6 +1722,25 @@ export default function WorkspacesPage() {
                   );
                 })()}
               </div>
+              {(() => {
+                const loaded = tasksByWorkspace[ws.id];
+                const completedCount = loaded
+                  ? loaded.filter(t => t.status === 'completed').length
+                  : (taskCounts[ws.id]?.completed ?? 0);
+                const busy = !!bulkDeleting[ws.id];
+                return (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      onClick={() => handleDeleteCompleted(ws.id, completedCount)}
+                      disabled={busy || completedCount === 0}
+                      className="text-[10px] px-2 py-0.5 rounded border border-gray-300 dark:border-gray-600 text-gray-600 dark:text-gray-300 hover:text-red-600 hover:border-red-300 dark:hover:text-red-400 disabled:opacity-50 disabled:hover:text-gray-600 disabled:hover:border-gray-300"
+                      title="Delete every completed task in this workspace at once. Failed and cancelled tasks are kept so they can still be retried."
+                    >
+                      {busy ? 'Deleting…' : `Delete completed tasks (${completedCount})`}
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
           )}
           {(apps.length > 0 || openPorts.length > 0 || githubRepoUrl || terminalUrl) && (
