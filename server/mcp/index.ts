@@ -19,6 +19,7 @@ import {
   getWorkingTaskCount,
   getMaxConcurrent,
   getTaskParticipants,
+  hasAgentAnswered,
   getTaskTurns,
   getReviewFindings,
   type Message,
@@ -366,7 +367,7 @@ function buildServer(ctx: AuthCtx): McpServer {
   server.registerTool(
     'reply_to_task',
     {
-      description: 'Reply to a task that is awaiting feedback. Resumes the Claude session with the new message. If another task is working on the same workspace, this reply is queued.',
+      description: 'Reply to a task that is awaiting feedback, or retry a failed task that has already run by telling it how to continue. Resumes the Claude session with the new message. If the workspace is at its concurrency limit, this reply is queued.',
       inputSchema: {
         task_id: z.string(),
         message: z.string().min(1).describe('Reply message to send to Claude'),
@@ -376,8 +377,13 @@ function buildServer(ctx: AuthCtx): McpServer {
     async ({ task_id, message }) => {
       const task = getOwnedTask(task_id, ctx);
       if (!task) return errorResult('Task not found');
-      if (task.status !== 'awaiting_feedback') {
-        return errorResult(`Task is not awaiting feedback (current status: ${task.status})`);
+      // A failed task is resumed the way the UI's Retry does it, but with the
+      // caller's message — provided there is a session to say it to.
+      const canRetry = task.status === 'failed' && !!task.claude_session_id && task.session_initialized !== 0 && hasAgentAnswered(task.id);
+      if (task.status !== 'awaiting_feedback' && !canRetry) {
+        return errorResult(task.status === 'failed'
+          ? 'Task failed before its Claude session ever answered, so there is no session to reply to — retry it from the UI'
+          : `Task is not awaiting feedback (current status: ${task.status})`);
       }
       addMessage(task.id, 'user', message, { username: ctx.username, source: ctx.authSource, clientLabel: ctx.clientLabel });
       // Mirrors the REST reply route: a reply refills the auto-wake budget, and

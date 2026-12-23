@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   -- into the prompt on the task's next resume, then cleared — see
   -- consumePendingRollbackNote / launchTask.
   pending_rollback_note TEXT,
+  -- Text a QUEUED task's session is to be resumed with, when that text is not a
+  -- user message (a wake-up nudge, an advisor catch-up). See queueTaskResume.
+  pending_resume TEXT,
   -- JSON VerificationSummary: the harness's account of the task's tests (services/verification.ts).
   verification TEXT,
   -- Draft PR URL opened by a fork-PR-mode completion (see workspace_settings.fork_pr_mode).

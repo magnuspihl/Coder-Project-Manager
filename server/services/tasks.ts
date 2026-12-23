@@ -81,6 +81,8 @@ export interface Task {
   wake_count: number;
   /** Set by a rollback; injected into the prompt on the task's next resume. */
   pending_rollback_note: string | null;
+  /** Text to resume this task's session with once a slot frees; only ever set while `queued`. See queueTaskResume. */
+  pending_resume: string | null;
   /** JSON VerificationSummary — the harness's account of the task's tests (services/verification.ts). */
   verification: string | null;
   created_at: string;
@@ -568,7 +570,38 @@ export function updateTaskStatus(taskId: string, status: string, failedReason?: 
   } else {
     db.prepare('UPDATE tasks SET status = ?, failed_reason = NULL, updated_at = ? WHERE id = ?').run(status, now, taskId);
   }
+  // Leaving the queue — launched, cancelled, failed — ends whatever resume was
+  // waiting in it, so a later retry or reply can never pick up a stale one.
+  if (status !== 'queued') {
+    db.prepare('UPDATE tasks SET pending_resume = NULL WHERE id = ? AND pending_resume IS NOT NULL').run(taskId);
+  }
   if (before && before.status !== status) emitTaskStatusChanged(taskId, before.status, status);
+}
+
+/**
+ * Queue a task whose session is to be resumed with `text` when a slot frees.
+ *
+ * For resumes that are not user messages (wake-ups, advisor catch-ups): a user
+ * message is already on record in the conversation, but this text exists nowhere
+ * else, so it is stored on the task — which is also what carries it across a CPM
+ * restart. One transaction, so a crash can't leave the text on a task that was
+ * never queued, or the other way round.
+ */
+export function queueTaskResume(taskId: string, text: string): void {
+  const db = getDb();
+  db.transaction(() => {
+    db.prepare('UPDATE tasks SET pending_resume = ? WHERE id = ?').run(text, taskId);
+    updateTaskStatus(taskId, 'queued');
+  })();
+}
+
+/**
+ * Has the task's own agent ever answered? Then its session has run, and any
+ * further turn must resume it. Advisors' messages don't count: they come from
+ * other sessions, and can precede this task's first turn.
+ */
+export function hasAgentAnswered(taskId: string): boolean {
+  return !!getDb().prepare("SELECT 1 FROM messages WHERE task_id = ? AND role = 'assistant' AND participant_id IS NULL LIMIT 1").get(taskId);
 }
 
 export function updateTaskPosition(taskId: string, newPosition: number): void {

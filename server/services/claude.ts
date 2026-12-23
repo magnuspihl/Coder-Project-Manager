@@ -1,7 +1,7 @@
 import { spawn, execFile, ChildProcess } from 'child_process';
 import { createReadStream, createWriteStream, promises as fsPromises } from 'fs';
 import { randomUUID } from 'crypto';
-import { updateTaskStatus, addMessage, addTokenUsage, recordContextTokens, getMessages, getNextQueuedTask, getWorkingTask, getWorkingTaskCount, getMaxConcurrent, getTask, deleteCurrentSessionAssistantMessages, updateMessageCost, buildTaskParticipantContext, buildTaskMentionInstruction, updateTaskParticipantProjectDir, getTaskParticipants, getTaskParticipant, getPendingCompletionTask, setPendingComplete, markSessionInitialized, createTaskTurn, getTaskTurns, getLatestTaskTurn, completeTaskTurn, setActiveTaskTurnRole, incrementReviewLoopCount, resetReviewLoopCount, createTaskRequestFromTask, createReviewFindings, setTaskVerification, getReviewFinding, type ReviewFinding, type NewFinding, setTurnReview, setFindingProof, hasOpenBlockingFindings, getReviewFindings, getFindingsInFlight, closeOutstandingOnPass, getDismissedFindings, getPriorFindings, getUserReplies, findingRef, findFindingByRef, verifyClaimedFixes, reraiseReviewFinding, reopenUnreportedFindings, setReviewFindingState, setTaskWake, clearTaskWake, incrementTaskWakeCount, getTasksWithPendingWake, consumePendingRollbackNote, type Task, type TaskParticipant } from './tasks.js';
+import { updateTaskStatus, addMessage, addTokenUsage, recordContextTokens, getMessages, getNextQueuedTask, getWorkingTask, getWorkingTaskCount, getMaxConcurrent, getTask, deleteCurrentSessionAssistantMessages, updateMessageCost, buildTaskParticipantContext, buildTaskMentionInstruction, updateTaskParticipantProjectDir, getTaskParticipants, getTaskParticipant, getPendingCompletionTask, setPendingComplete, markSessionInitialized, createTaskTurn, getTaskTurns, getLatestTaskTurn, completeTaskTurn, setActiveTaskTurnRole, incrementReviewLoopCount, resetReviewLoopCount, createTaskRequestFromTask, createReviewFindings, setTaskVerification, getReviewFinding, type ReviewFinding, type NewFinding, setTurnReview, setFindingProof, hasOpenBlockingFindings, getReviewFindings, getFindingsInFlight, closeOutstandingOnPass, getDismissedFindings, getPriorFindings, getUserReplies, findingRef, findFindingByRef, verifyClaimedFixes, reraiseReviewFinding, reopenUnreportedFindings, setReviewFindingState, queueTaskResume, hasAgentAnswered, resetTaskSession, setTaskWake, clearTaskWake, incrementTaskWakeCount, getTasksWithPendingWake, consumePendingRollbackNote, type Task, type TaskParticipant } from './tasks.js';
 import { findUserWorkspaceByName, findUserWorkspaceById, getWorkspacesForUser } from './workspace-cache.js';
 import { getDb } from '../db/index.js';
 import { handleTaskLaunchGit, handleTaskResumeGit, handleTaskCompletionGit, fetchGitHubToken, isRemoteAllowed, recordTurnCheckpoint } from './git.js';
@@ -2486,19 +2486,36 @@ export async function processQueue(workspaceId: string): Promise<void> {
       const next = getNextQueuedTask(workspaceId);
       if (!next) break;
 
-      // Detect resume-pending task (was awaiting_feedback, user replied, got re-queued)
-      if (next.claude_session_id) {
-        const msgs = getMessages(next.id);
-        const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
-        if (lastMsg && lastMsg.role === 'user' && msgs.some(m => m.role === 'assistant')) {
-          await launchTask(next, true, lastMsg.content, lastMsg.id);
-          continue;
-        }
-      }
-
-      await launchTask(next);
+      const resume = queuedResume(next);
+      if (resume) await launchTask(next, true, resume.text, resume.messageId);
+      else await launchTask(next);
     }
   });
+}
+
+/** What a session is resumed with when it was re-queued mid-turn, with nothing new to say to it. */
+const CONTINUE_PROMPT =
+  '[Automatic message from CPM — the user did not send this. Your previous turn was interrupted before it finished.]\n\nContinue where you left off.';
+
+/**
+ * How a queued task's session is to be resumed, or null for one that has not
+ * run yet and starts from its original prompt.
+ *
+ * WHETHER it is a resume depends only on whether the session has run — never on
+ * which message happens to be last. CPM's own notes and advisors' messages land
+ * after the message that queued the task, and reading those as "not a resume"
+ * replayed the original prompt into a session id that already existed.
+ * (After reset-session this is still a "resume": launchTask sees
+ * session_initialized = 0 and starts the new session with the user's text.)
+ */
+function queuedResume(task: Task): { text: string; messageId?: string } | null {
+  if (!task.claude_session_id) return null;
+  if (task.pending_resume) return { text: task.pending_resume };
+  if (!hasAgentAnswered(task.id)) return null;
+  // The user's message, if the agent has not answered it yet; otherwise the task
+  // was re-queued in the middle of a turn (e.g. a CPM restart).
+  const last = getMessages(task.id).filter(m => !m.participant_id && m.role !== 'system').at(-1);
+  return last?.role === 'user' ? { text: last.content, messageId: last.id } : { text: CONTINUE_PROMPT };
 }
 
 /**
@@ -2607,6 +2624,14 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
     await handleTaskResumeGit(task);
   } else {
     await handleTaskLaunchGit(task);
+  }
+
+  // A fresh start whose session id an earlier turn already used (that turn ended
+  // without any answer and is being retried from the original prompt): the id is
+  // taken on disk, and --session-id would be refused with "already in use".
+  if (!isResume && getTaskTurns(task.id).some(t => t.role === 'implementer' && t.claude_session_id === task.claude_session_id)) {
+    task.claude_session_id = resetTaskSession(task.id);
+    task.session_initialized = 0;
   }
 
   // Use --resume only when the current session_id has actually been created
@@ -2863,11 +2888,16 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
       return;
     }
     // Fail fast if the workspace is already at the concurrency limit.
-    // The workspace lock should prevent this, but the DB is the source of truth.
+    // The workspace lock mostly prevents this, but reviews start and hand back
+    // without it, so the DB is the source of truth. A task that is already
+    // `working` (its reviewer handing back to the implementer) holds its own slot.
     const workingCount = getWorkingTaskCount(task.workspace_id);
     const maxConcurrent = getMaxConcurrent(task.workspace_id);
-    if (workingCount >= maxConcurrent) {
+    if (current.status !== 'working' && workingCount >= maxConcurrent) {
       console.log(`[claude-executor] Refusing to launch ${task.id}: workspace at concurrency limit ${maxConcurrent}`);
+      // A task from the queue simply stays queued. A direct resume (resumeTask)
+      // has to be put there with its text, or that text is lost.
+      if (isResume && feedback && current.status === 'awaiting_feedback') queueTaskResume(task.id, feedback);
       return;
     }
 
@@ -3024,11 +3054,12 @@ export async function resumeTask(task: Task, feedback: string): Promise<void> {
     const current = getTask(task.id);
     if (!current || current.status !== 'awaiting_feedback') return;
 
-    // If at concurrency limit, re-queue to be picked up when a slot frees
+    // If at concurrency limit, queue it — with its text, which is what
+    // processQueue resumes the session with when a slot frees.
     const workingCount = getWorkingTaskCount(task.workspace_id);
     const maxConcurrent = getMaxConcurrent(task.workspace_id);
     if (workingCount >= maxConcurrent) {
-      updateTaskStatus(task.id, 'queued');
+      queueTaskResume(task.id, feedback);
       return;
     }
 
@@ -3707,7 +3738,7 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
     }
   };
 
-  const interval = setInterval(poll, 5000);
+  const interval = setInterval(poll, TASK_POLL_INTERVAL_MS);
   activePollers.set(task.id, interval);
   poll();
 }
@@ -5915,6 +5946,8 @@ function parseTaskRequestsForTask(task: Task, text: string): void {
 
 // ─── Agent-scheduled wake-ups ───────────────────────────────────────────
 
+/** How often a running task's output file is read. Overridable so tests need not wait 5 s per turn. */
+const TASK_POLL_INTERVAL_MS = parseInt(process.env.CPM_TASK_POLL_INTERVAL_MS || '5000', 10);
 /** Shortest wake-up CPM will honour. Below this the poller can't resolve it anyway. */
 const WAKE_MIN_MS = 30_000;
 /** Longest. A task that needs more than this should be told to the user, not slept on. */
@@ -6101,9 +6134,10 @@ export async function processPendingWakes(): Promise<void> {
       wakeProbeBackoff.delete(task.id);
 
       // Workspace is at its concurrency limit. Leave the wake armed and retry
-      // next tick rather than routing through the queue: a queued task whose
-      // last message isn't a user message would be relaunched with its ORIGINAL
-      // prompt, replaying the whole task instead of resuming it.
+      // next tick rather than queueing: a queued task can't be replied to, and
+      // the wake would be spent before it could run. Only a first check — the
+      // slot can still be lost while resumeTask waits for the workspace lock, in
+      // which case it queues the task together with the nudge.
       if (getWorkingTaskCount(task.workspace_id) >= getMaxConcurrent(task.workspace_id)) {
         console.log(`[wake] Task ${task.id} due but workspace busy — retrying next tick`);
         continue;
