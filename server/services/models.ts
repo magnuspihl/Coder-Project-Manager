@@ -1,10 +1,7 @@
 import { sshExec } from './claude.js';
-
-export interface ModelInfo {
-  id: string;
-  display_name: string;
-  provider: 'anthropic' | 'ollama-local' | 'ollama-cloud';
-}
+import { FALLBACK_ANTHROPIC } from './anthropic-models.js';
+import type { ModelInfo } from './anthropic-models.js';
+export type { ModelInfo };
 
 const OLLAMA_BASE_URL = 'http://192.168.1.199:11434';
 
@@ -14,26 +11,6 @@ const ANTHROPIC_CACHE_TTL_MS = 60 * 60 * 1000;
 
 let ollamaCache: { models: ModelInfo[]; timestamp: number } | null = null;
 const OLLAMA_CACHE_TTL_MS = 5 * 60 * 1000; // Shorter — models can be pulled/removed
-
-// Fallback list when Anthropic API fetch fails.
-// NOTE: On Coder workspaces, Claude Code is authenticated through the managed
-// Coder/OAuth gateway, so there is usually no `~/.claude/.credentials` apiKey or
-// $ANTHROPIC_API_KEY for the live /v1/models fetch to use — meaning this list is
-// effectively the source of truth. Keep it current as new models ship.
-// Ordered newest-first so the latest model surfaces at the top of the dropdown.
-const FALLBACK_ANTHROPIC: ModelInfo[] = [
-  { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', provider: 'anthropic' },
-  { id: 'claude-fable-5-1', display_name: 'Claude Fable 5.1', provider: 'anthropic' },
-  { id: 'claude-sonnet-5', display_name: 'Claude Sonnet 5', provider: 'anthropic' },
-  { id: 'claude-opus-5', display_name: 'Claude Opus 5', provider: 'anthropic' },
-  { id: 'claude-fable-5', display_name: 'Claude Fable 5', provider: 'anthropic' },
-  { id: 'claude-opus-4-8', display_name: 'Claude Opus 4.8', provider: 'anthropic' },
-  { id: 'claude-opus-4-7', display_name: 'Claude Opus 4.7', provider: 'anthropic' },
-  { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6', provider: 'anthropic' },
-  { id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6', provider: 'anthropic' },
-  { id: 'claude-haiku-4-5-20251001', display_name: 'Claude Haiku 4.5', provider: 'anthropic' },
-  { id: 'claude-sonnet-4-5-20250514', display_name: 'Claude Sonnet 4.5', provider: 'anthropic' },
-];
 
 /**
  * Fetch available models from both Anthropic (via workspace SSH) and Ollama.
@@ -93,11 +70,12 @@ async function fetchAnthropicModels(workspaceName: string): Promise<ModelInfo[]>
 }
 
 function useAnthropicFallback(workspaceName: string): ModelInfo[] {
+  const models = [...FALLBACK_ANTHROPIC];
   anthropicCache.set(workspaceName, {
-    models: FALLBACK_ANTHROPIC,
+    models,
     timestamp: Date.now() - ANTHROPIC_CACHE_TTL_MS + 5 * 60 * 1000,
   });
-  return FALLBACK_ANTHROPIC;
+  return models;
 }
 
 // ─── Ollama ─────────────────────────────────────────────────────────────
