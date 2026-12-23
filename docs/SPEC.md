@@ -147,6 +147,9 @@ An agent can therefore schedule its own resume by emitting a `[WAKE]` block (see
 - The wake is **not sticky**: it is cleared when the turn starts, so the agent must re-emit it each turn it
   wants another. `wake_count` additionally caps consecutive wake-ups taken without user input
   (`CPM_MAX_AUTO_WAKES`, default 12) and is reset whenever the user replies.
+- A due wake stays armed while the workspace is at its concurrency limit. If the slot is lost only after the
+  wake was taken (or on "Wake now" at the limit), the task is `queued` with the wake-up text in
+  `tasks.pending_resume`, and its session is resumed with that text when a slot frees — also after a restart.
 - Replying implicitly cancels a pending wake-up. The user can also fire it early or cancel it outright
   (`POST` / `DELETE /api/tasks/:taskId/wake`).
 - Work that must survive the turn has to be detached with `setsid` — `nohup` alone leaves it in the SSH

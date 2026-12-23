@@ -1010,6 +1010,11 @@ router.post('/tasks/:taskId/compact-session', requireAuth, async (req: Request, 
     res.status(400).json({ error: 'No assistant turns to compact yet.' });
     return;
   }
+  // One turn, one prompt: compacting now would replace the queued wake-up.
+  if (task.pending_resume) {
+    res.status(409).json({ error: 'A wake-up is queued for this task. Compact the session after it has run.' });
+    return;
+  }
 
   addMessage(task.id, 'system', 'Compacting session — Claude will summarize prior turns to free up context.', { source: req.authSource, clientLabel: req.clientLabel });
   // Stored bare; launchTask attaches the summarization instructions on the way

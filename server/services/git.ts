@@ -529,11 +529,20 @@ async function resolveBaseRemote(ws: string, dir: string, forkPrMode: boolean, u
 // ─── Task Launch: create worktree ────────────────────────────────────────────
 
 /**
- * Called when a NEW task is about to be launched.
- * Creates a git worktree on a new branch for the task.
+ * Called when a task is about to be launched from its original prompt.
+ * Creates a git worktree on a new branch for the task — unless it already has
+ * one from an earlier attempt, which is used as it is.
  * Mutates task.worktree_path and task.git_branch on success.
  */
 export async function handleTaskLaunchGit(task: Task): Promise<void> {
+  if (task.worktree_path) {
+    // Only a confirmed 'no' leads to creating one: if the workspace could not be
+    // asked, the recorded worktree is still the right place to run.
+    const exists = await coderSsh(task.workspace_name,
+      `test -e ${shellEscape(`${task.worktree_path}/.git`)} && echo yes || echo no`, GIT_T_READ, task.user_id).catch(() => 'unknown');
+    if (exists.trim() !== 'no') return;
+  }
+
   const dir = task.project_dir;
   if (!dir) return;
 

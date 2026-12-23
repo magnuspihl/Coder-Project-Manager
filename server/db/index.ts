@@ -614,6 +614,9 @@ export function getDb(): Database.Database {
   if (!tasksCols6.some(c => c.name === 'pending_rollback_note')) {
     db.exec("ALTER TABLE tasks ADD COLUMN pending_rollback_note TEXT");
   }
+  if (!tasksCols6.some(c => c.name === 'pending_resume')) {
+    db.exec("ALTER TABLE tasks ADD COLUMN pending_resume TEXT");
+  }
   const msgCols3 = db.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
   if (!msgCols3.some(c => c.name === 'stale_at')) {
     db.exec("ALTER TABLE messages ADD COLUMN stale_at TEXT");
