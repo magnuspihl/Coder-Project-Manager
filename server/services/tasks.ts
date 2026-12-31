@@ -1021,6 +1021,21 @@ export function getWorkingTask(workspaceId: string): Task | undefined {
     .get(workspaceId) as Task | undefined;
 }
 
+/**
+ * The working task that `task`'s completion has to wait for, if any.
+ *
+ * Tasks in their own worktree never block each other: completion works in the
+ * completing task's worktree and on the remote. The exception is a task running
+ * directly in the main checkout (no worktree could be created), because
+ * completion also updates that checkout — changing files, or even the branch,
+ * under a live agent.
+ */
+export function getCompletionBlocker(task: Task): Task | undefined {
+  return getDb()
+    .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND id != ? AND status = 'working' AND worktree_path IS NULL AND project_dir = ? AND deleted_at IS NULL LIMIT 1")
+    .get(task.workspace_id, task.id, task.project_dir) as Task | undefined;
+}
+
 export function getWorkingTaskCount(workspaceId: string): number {
   const db = getDb();
   const row = db
@@ -1068,14 +1083,17 @@ export function getPendingCompletionTask(workspaceId: string): Task | undefined 
   // until the agent lands in awaiting_feedback.
   //
   // 'failed'/git_error is also admitted: /complete (and the MCP equivalent) allow
-  // retrying completion on a git-error task, and when the workspace is busy they
+  // retrying completion on a git-error task, and when it has to wait they
   // defer it by setting pending_complete=1 while the status stays 'failed'. That
-  // deferred completion must still flush once the workspace goes idle — excluding
+  // deferred completion must still flush once the blocker finishes — excluding
   // it would strand pending_complete=1 forever and the promised completion would
   // silently never run.
-  return getDb()
-    .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND pending_complete = 1 AND (status = 'awaiting_feedback' OR (status = 'failed' AND failed_reason = 'git_error')) AND deleted_at IS NULL ORDER BY position ASC LIMIT 1")
-    .get(workspaceId) as Task | undefined;
+  //
+  // One that is still blocked by a task in the main checkout stays pending.
+  const pending = getDb()
+    .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND pending_complete = 1 AND (status = 'awaiting_feedback' OR (status = 'failed' AND failed_reason = 'git_error')) AND deleted_at IS NULL ORDER BY position ASC")
+    .all(workspaceId) as Task[];
+  return pending.find(t => !getCompletionBlocker(t));
 }
 
 /**

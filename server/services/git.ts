@@ -68,6 +68,16 @@ const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  */
 const completionDeadline = new AsyncLocalStorage<{ endsAt: number }>();
 
+/**
+ * All worktrees of a repository share one `.git`, so a completion step can find a
+ * ref or config file briefly locked by another task's agent running git at the
+ * same moment. Git reports that instead of waiting for it, and has changed nothing
+ * that repeating the command would not redo safely — so completion just tries again.
+ */
+const GIT_LOCK_CONTENTION = /cannot lock ref|could not lock config file|unable to create '[^']*\.lock'/i;
+const GIT_LOCK_ATTEMPTS = 5;
+const GIT_LOCK_RETRY_DELAY_MS = 1_000;
+
 /** Run `fn` under an overall wall-clock deadline for remote calls. */
 function withCompletionDeadline<T>(totalMs: number, fn: () => Promise<T>): Promise<T> {
   return completionDeadline.run({ endsAt: Date.now() + totalMs }, fn);
@@ -76,11 +86,12 @@ function withCompletionDeadline<T>(totalMs: number, fn: () => Promise<T>): Promi
 /**
  * Module-wide stand-in for the real `sshExec`: identical, except that inside a
  * `withCompletionDeadline` scope it shortens each step to whatever is left of the
- * overall budget and refuses outright once that budget is spent. Everything in
+ * overall budget, refuses outright once that budget is spent, and retries steps
+ * that lost a race for a git lock. Everything in
  * this file calls remote commands through here (directly, or via sshGh/adoApi),
  * so the deadline cannot be bypassed by adding another step.
  */
-function sshExec(
+async function sshExec(
   workspaceName: string,
   command: string,
   timeout = 15000,
@@ -89,14 +100,22 @@ function sshExec(
 ): Promise<string> {
   const ctx = completionDeadline.getStore();
   if (!ctx) return coderSshExec(workspaceName, command, timeout, userId, maxBuffer);
-  const left = ctx.endsAt - Date.now();
-  if (left <= 0) {
-    return Promise.reject(new Error(
-      `the git completion flow ran out of its ${Math.round(GIT_T_COMPLETION_TOTAL / 1000)}s overall time budget ` +
-      `(the workspace or its git remote is responding too slowly) — retry completion`,
-    ));
+  for (let attempt = 1; ; attempt++) {
+    const left = ctx.endsAt - Date.now();
+    if (left <= 0) {
+      throw new Error(
+        `the git completion flow ran out of its ${Math.round(GIT_T_COMPLETION_TOTAL / 1000)}s overall time budget ` +
+        `(the workspace or its git remote is responding too slowly) — retry completion`,
+      );
+    }
+    try {
+      return await coderSshExec(workspaceName, command, Math.min(timeout, left), userId, maxBuffer);
+    } catch (err) {
+      const output = (err as RemoteExecError).output ?? '';
+      if (attempt >= GIT_LOCK_ATTEMPTS || (err as RemoteExecError).timedOut || !GIT_LOCK_CONTENTION.test(output)) throw err;
+      await delay(GIT_LOCK_RETRY_DELAY_MS);
+    }
   }
-  return coderSshExec(workspaceName, command, Math.min(timeout, left), userId, maxBuffer);
 }
 
 // Alias to the deadline-aware executor above. Task-scoped functions below shadow
