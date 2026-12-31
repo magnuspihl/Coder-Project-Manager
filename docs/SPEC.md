@@ -145,9 +145,15 @@ An agent can therefore schedule its own resume by emitting a `[WAKE]` block (see
 - `processPendingWakes` (every `CPM_WAKE_POLL_INTERVAL_MS`, default 30s) resumes the task from
   `awaiting_feedback` once `wake_file` exists on the workspace, or `wake_at` passes — whichever is first.
   A failed sentinel probe (workspace stopped) backs off for 5 minutes; the `after` deadline still applies.
+- `awaiting_feedback` with `wake_at` set is **asleep**, not waiting for the user. It is not a status of its own;
+  the UI shows it as "Sleeping" (own colour, own count, no chime) and webhooks carry `asleep` (§12.4).
 - The wake is **not sticky**: it is cleared when the turn starts, so the agent must re-emit it each turn it
   wants another. `wake_count` additionally caps consecutive wake-ups taken without user input
-  (`CPM_MAX_AUTO_WAKES`, default 12) and is reset whenever the user replies.
+  (`CPM_MAX_AUTO_WAKES`, default 12) and is reset whenever the user replies. Reaching the cap clears the wake,
+  leaves a system message and emits `task.wakes_paused`. Compacting a sleeping task keeps its wake.
+- The wake stays armed until its turn has started, so a CPM restart in between fires it again. If the turn
+  cannot be started, the wake is re-armed for 5 minutes later. A due wake is held back for up to 10 minutes
+  while the Claude process of the previous turn is still running.
 - A due wake stays armed while the workspace is at its concurrency limit. If the slot is lost only after the
   wake was taken (or on "Wake now" at the limit), the task is `queued` with the wake-up text in
   `tasks.pending_resume`, and its session is resumed with that text when a slot frees — also after a restart.
@@ -341,7 +347,7 @@ The app server should:
 1. Parse each line as JSON
 2. Forward relevant events to the client via WebSocket
 3. Store assistant messages in the database as conversation history
-4. On `result` event, transition the task to `awaiting_feedback`
+4. On the `result` event of CPM's own prompt, transition the task to `awaiting_feedback`. One run can emit several: after an interrupt, `--resume` first ends a small turn of its own about the background command that was killed (`origin.kind: "task-notification"`), and only then starts on the prompt (`isHousekeepingResult`)
 
 ### What to Store vs. Stream
 
@@ -934,7 +940,8 @@ different tasks are independent and may interleave.
 
 Common `data` fields on every task event: `task_id`, `sequence`, `workspace_id`,
 `workspace_name`, `title`, `timestamp` (= the envelope's `created_at`).
-Payloads are metadata only: never the task prompt or any message content. The
+Payloads are metadata only: never the task prompt or any message content
+(`wake_note` in `task.wakes_paused` is the one agent-written text). The
 title is the task's display title (on `task.created` it is the immediate
 heuristic title — CPM refines it with an LLM shortly after, and later events
 carry the refined one).
@@ -990,6 +997,9 @@ from reviewer back to implementer while the task stays `working`). Statuses:
     "last_turn_ended": true,
     "failed_reason": null,
     "review_loop_count": 1,
+    "asleep": false,
+    "wake_at": null,
+    "wake_file": null,
     "timestamp": "2026-11-27T15:20:00.000Z"
   }
 }
@@ -1006,6 +1016,10 @@ from reviewer back to implementer while the task stays `working`). Statuses:
 - `failed_reason` — set only when `new_status` is `failed` (e.g. `spawn_error`,
   `git_error`, `rate_limited:<unix resetsAt>`, or a free-text error); `null` otherwise.
 - `review_loop_count` — fix rounds the auto-review loop has spent.
+- `asleep` — always present. `true` when `new_status` is `awaiting_feedback` and the agent scheduled its own
+  wake-up: it resumes by itself and nobody is needed. `false` with `awaiting_feedback` means it needs a person.
+- `wake_at` / `wake_file` — when it resumes at the latest, and the file that wakes it earlier (or `null`).
+  Both `null` when not asleep.
 
 #### `task.review_finished`
 
@@ -1047,6 +1061,35 @@ Emitted once when a reviewer turn ends — with a verdict, or without one
   count before that round is spent.
 - `status` — the task's status at that moment (usually still `working`; the
   following `task.status_changed`, if any, tells you where it went).
+
+#### `task.wakes_paused`
+
+Emitted when a sleeping task reached the cap on automatic wake-ups in a row (`CPM_MAX_AUTO_WAKES`). Its status
+stays `awaiting_feedback`, but it no longer resumes by itself: it needs a reply. Targets with an explicit list of
+event types only get it once it is added to that list; targets on "all" get it at once.
+
+```json
+{
+  "id": "7c4d...",
+  "type": "task.wakes_paused",
+  "created_at": "2026-12-31T10:00:00.000Z",
+  "data": {
+    "task_id": "0b6d3f2a-1c2d-4e5f-8a9b-1c2d3e4f5a6b",
+    "sequence": 31,
+    "workspace_id": "c7b0e1d2-...",
+    "workspace_name": "agent-box",
+    "title": "Render the promo video",
+    "status": "awaiting_feedback",
+    "wake_count": 12,
+    "wake_file": "/tmp/render.done",
+    "wake_note": "read /tmp/render.log and report",
+    "timestamp": "2026-12-31T10:00:00.000Z"
+  }
+}
+```
+
+`wake_file` / `wake_note` are those of the wake-up that was dropped (or `null`). `wake_note` is the agent's note to
+itself — the one piece of agent-written text in any event.
 
 #### `task.deleted`
 

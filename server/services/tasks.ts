@@ -227,6 +227,8 @@ export interface TaskCounts {
   failed: number;
   completed: number;
   cancelled: number;
+  /** How many of `awaiting_feedback` have a wake-up armed: they resume by themselves and need nobody. */
+  sleeping: number;
 }
 
 /**
@@ -272,18 +274,19 @@ function generateTitleFallback(prompt: string): string {
 export function getTaskCountsByWorkspace(): Record<string, TaskCounts> {
   const db = getDb();
   const rows = db.prepare(
-    `SELECT workspace_id, status, COUNT(*) as count FROM tasks
+    `SELECT workspace_id, status, COUNT(*) as count, COUNT(wake_at) as armed FROM tasks
      WHERE status IN ('working', 'queued', 'awaiting_feedback', 'failed', 'completed', 'cancelled')
        AND deleted_at IS NULL
      GROUP BY workspace_id, status`
-  ).all() as Array<{ workspace_id: string; status: string; count: number }>;
+  ).all() as Array<{ workspace_id: string; status: string; count: number; armed: number }>;
 
   const result: Record<string, TaskCounts> = {};
   for (const row of rows) {
     if (!result[row.workspace_id]) {
-      result[row.workspace_id] = { working: 0, queued: 0, awaiting_feedback: 0, failed: 0, completed: 0, cancelled: 0 };
+      result[row.workspace_id] = { working: 0, queued: 0, awaiting_feedback: 0, failed: 0, completed: 0, cancelled: 0, sleeping: 0 };
     }
     result[row.workspace_id][row.status as keyof TaskCounts] = row.count;
+    if (row.status === 'awaiting_feedback') result[row.workspace_id].sleeping = row.armed;
   }
   return result;
 }
