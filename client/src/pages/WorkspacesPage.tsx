@@ -48,6 +48,7 @@ import {
 } from '../api/client';
 import { KOKORO_VOICES } from '../utils/kokoroTTS';
 import { playChime } from '../utils/chime';
+import { awaitingUserCount, displayStatus, startedNeedingUser, statusLabel } from '../utils/taskStatus';
 import { useDraft, useSessionState } from '../hooks/useDraft';
 import TaskDetailModal from '../components/TaskDetailModal';
 import IssueTaskModal from '../components/IssueTaskModal';
@@ -85,8 +86,9 @@ const STATUS_ORDER: Record<string, number> = {
   cancelled: 1,
   awaiting_feedback: 2,
   working: 3,
-  queued: 4,
-  completed: 5,
+  sleeping: 4,
+  queued: 5,
+  completed: 6,
 };
 
 const STATUS_COLORS: Record<string, string> = {
@@ -95,6 +97,7 @@ const STATUS_COLORS: Record<string, string> = {
   awaiting_feedback: 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-400',
   completed: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
   failed: 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400',
+  sleeping: 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300',
   cancelled: 'bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400',
 };
 
@@ -428,7 +431,7 @@ export default function WorkspacesPage() {
           let chimed = false;
           for (const t of tasks) {
             const old = prev.get(t.id);
-            if (old && old !== 'awaiting_feedback' && t.status === 'awaiting_feedback') {
+            if (startedNeedingUser(old, displayStatus(t))) {
               playChime();
               chimed = true;
               break;
@@ -439,7 +442,7 @@ export default function WorkspacesPage() {
       }
       const next = new Map<string, string>();
       for (const tasks of Object.values(tasksMap)) {
-        for (const t of tasks) next.set(t.id, t.status);
+        for (const t of tasks) next.set(t.id, displayStatus(t));
       }
       prevTaskStatusesRef.current = next;
 
@@ -498,7 +501,7 @@ export default function WorkspacesPage() {
     const result: Record<string, Task[]> = {};
     for (const [wsId, tasks] of Object.entries(tasksByWorkspace)) {
       result[wsId] = [...tasks].sort((a, b) => {
-        const statusDiff = (STATUS_ORDER[a.status] ?? 99) - (STATUS_ORDER[b.status] ?? 99);
+        const statusDiff = (STATUS_ORDER[displayStatus(a)] ?? 99) - (STATUS_ORDER[displayStatus(b)] ?? 99);
         if (statusDiff !== 0) return statusDiff;
         // Within the same status, most recently entered state goes first
         return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
@@ -1206,8 +1209,8 @@ export default function WorkspacesPage() {
               ⏰ {timeUntil(task.wake_at)}
             </span>
           )}
-          <span className={`text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${STATUS_COLORS[task.status] || ''}`}>
-            {task.status.replace('_', ' ')}
+          <span className={`text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${STATUS_COLORS[displayStatus(task)] || ''}`}>
+            {statusLabel(displayStatus(task))}
           </span>
         </div>
       </div>
@@ -1827,8 +1830,11 @@ export default function WorkspacesPage() {
                   {counts.working > 0 && (
                     <span className="text-blue-600 dark:text-blue-400">{counts.working} working</span>
                   )}
-                  {counts.awaiting_feedback > 0 && (
-                    <span className="text-yellow-600 dark:text-yellow-400">{counts.awaiting_feedback} awaiting</span>
+                  {awaitingUserCount(counts) > 0 && (
+                    <span className="text-yellow-600 dark:text-yellow-400">{awaitingUserCount(counts)} awaiting</span>
+                  )}
+                  {(counts.sleeping ?? 0) > 0 && (
+                    <span className="text-indigo-600 dark:text-indigo-400" title="The agent scheduled its own follow-up — nothing needed from you">{counts.sleeping} sleeping</span>
                   )}
                   {counts.queued > 0 && (
                     <span className="text-gray-500 dark:text-gray-400">{counts.queued} queued</span>

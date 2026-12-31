@@ -361,6 +361,8 @@ export interface TaskCounts {
   failed: number;
   completed: number;
   cancelled: number;
+  /** How many of `awaiting_feedback` are asleep (a wake-up is armed). */
+  sleeping?: number;
 }
 
 export interface TokenTotals {
@@ -455,7 +457,7 @@ export const verifyClaudeAccount = (id: string) =>
 
 // ─── Outgoing webhooks (admin) ──────────────────────────────────────────────
 
-export type WebhookEventType = 'task.created' | 'task.status_changed' | 'task.review_finished' | 'task.deleted';
+export type WebhookEventType = 'task.created' | 'task.status_changed' | 'task.review_finished' | 'task.wakes_paused' | 'task.deleted';
 
 export interface WebhookTarget {
   id: string;

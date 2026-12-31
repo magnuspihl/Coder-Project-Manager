@@ -179,9 +179,9 @@ dbTest('the status payload has the documented fields and a per-task sequence tha
   assert.deepEqual(all.map(e => e.data.sequence), all.map((_, i) => i + 1));
   const ev = all.find(e => e.type === 'task.status_changed')!;
   assert.deepEqual(Object.keys(ev.data).sort(), [
-    'active_turn_role', 'failed_reason', 'last_turn_ended', 'last_turn_number', 'last_turn_role',
+    'active_turn_role', 'asleep', 'failed_reason', 'last_turn_ended', 'last_turn_number', 'last_turn_role',
     'new_status', 'old_status', 'review_loop_count', 'sequence', 'task_id', 'timestamp', 'title',
-    'workspace_id', 'workspace_name',
+    'wake_at', 'wake_file', 'workspace_id', 'workspace_name',
   ]);
   assert.equal(ev.data.active_turn_role, 'implementer');
   assert.equal(ev.data.workspace_id, 'id-seq-ws');
@@ -578,4 +578,23 @@ dbTest('a delivery left pending for a target that is disabled is settled as fail
   assert.equal(d.status, 'failed');
   assert.match(d.lastError!, /target disabled/);
   assert.equal(sent.length, 0);
+});
+
+dbTest('task.wakes_paused reaches a target subscribed to everything at once, and one with its own list only after it is added there', async () => {
+  const everything = addTarget();
+  const listed = addTarget({ eventTypes: ['task.status_changed'] });
+  const task = newTask();
+  W.emitWakesPaused(task.id);
+  assert.equal(events(task.id, 'task.wakes_paused').length, 1);
+  assert.deepEqual(deliveries(listed.id).filter(d => d.eventType === 'task.wakes_paused'), []);
+  assert.equal(deliveries(everything.id).filter(d => d.eventType === 'task.wakes_paused').length, 1);
+
+  // The older list still works, and the new type can be added to it.
+  T.updateTaskStatus(task.id, 'working');
+  assert.equal(deliveries(listed.id).filter(d => d.eventType === 'task.status_changed').length, 1);
+  const [types, error] = W.normalizeEventTypes(['task.status_changed', 'task.wakes_paused']);
+  assert.equal(error, null);
+  W.updateTarget(listed.id, { eventTypes: types });
+  W.emitWakesPaused(task.id);
+  assert.equal(deliveries(listed.id).filter(d => d.eventType === 'task.wakes_paused').length, 1);
 });

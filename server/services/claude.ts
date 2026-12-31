@@ -6,6 +6,7 @@ import { findUserWorkspaceByName, findUserWorkspaceById, getWorkspacesForUser } 
 import { getDb } from '../db/index.js';
 import { handleTaskLaunchGit, handleTaskResumeGit, handleTaskCompletionGit, fetchGitHubToken, isRemoteAllowed, recordTurnCheckpoint } from './git.js';
 import { closeIssueForCompletedTask } from './github-issues.js';
+import { emitWakesPaused } from './webhooks.js';
 import { getOllamaBaseUrl } from './models.js';
 import { getAttachmentsByTask, getAttachmentsByMessage, createAgentOutputAttachment, hasAgentOutputAttachment, sha256Hex, MAX_FILE_SIZE, type Attachment } from '../routes/uploads.js';
 import { writeCpmGuidelines } from './workspace-memory.js';
@@ -495,6 +496,35 @@ const activeProcesses = new Map<string, ChildProcess>();
 
 // Track polling intervals per task for reconnected tasks
 const activePollers = new Map<string, NodeJS.Timeout>();
+
+// Remote kills still under way, per task. They match on the session id, which
+// the next run of the same session carries too, so a launch waits for them.
+const pendingKills = new Map<string, Promise<unknown>>();
+
+/**
+ * Is `turnId` still the run this task is working on? Everything that settles a
+ * turn after an await (a poll, a verification) asks this first: the user may have
+ * interrupted that run and started another meanwhile, and an older run must never
+ * settle, kill or write into a newer one. The turn row is the run's identity. A
+ * null id (tasks from before turns were recorded) is checked on status alone.
+ */
+function isCurrentRun(taskId: string, turnId: string | null | undefined): boolean {
+  if (getTask(taskId)?.status !== 'working') return false;
+  return !turnId || getLatestTaskTurn(taskId)?.id === turnId;
+}
+
+/** First line of a run's output file, so a poller can tell its own run's output from a leftover. */
+const runHeader = (turnId: string) => JSON.stringify({ type: 'cpm_run', turn: turnId });
+
+/**
+ * The exit code in an exit file ("<code> <turn id>"), or `none` when an older run
+ * wrote it. A bare code (a credential-staging abort, or a run started by a CPM
+ * from before runs were tagged) is accepted.
+ */
+function ownExit(exitPart: string, turnId: string | null | undefined, none: string): string {
+  const [code, owner] = exitPart.split(/\s+/);
+  return owner && turnId && /^\d+$/.test(code) && owner !== turnId ? none : exitPart;
+}
 
 // Track last activity per task for liveness monitoring
 export interface TaskActivity {
@@ -1205,6 +1235,11 @@ const noReviewDeclared = new Set<string>();
 // by re-launching the implementer on a "fail". Stays set until the next
 // reviewer launches (launchReviewerOnTask), which clears it.
 const interruptedReviews = new Set<string>();
+
+/** The user interrupted this review — or has started another turn since, which clears the flag above. */
+function reviewSuperseded(taskId: string, turnId: string): boolean {
+  return interruptedReviews.has(taskId) || getLatestTaskTurn(taskId)?.id !== turnId;
+}
 
 // Task ids whose current reviewer turn was started by the user's "Review"
 // button rather than by auto-review. Its verdict still routes back to the
@@ -2204,11 +2239,14 @@ async function pollOutputAndExit(
   userId?: string | null,
 ): Promise<{ jsonPart: string; exitPart: string; truncated: boolean }> {
   const marker = `---CPM-EXIT-${randomUUID()}---`;
+  // The exit code is read BEFORE the output: once it is there the output is
+  // complete. The other way round, a run that finished between the two reads
+  // looked done with its last lines — result, [WAKE] — still unread.
   const command =
+    `x=$(cat ${shellEscape(exitFile)} 2>/dev/null || echo 'RUNNING'); ` +
     `{ tail -n +${linesRead + 1} ${shellEscape(outputFile)} 2>/dev/null ` +
     `| head -c ${POLL_MAX_CHUNK_BYTES}; }; ` +
-    `echo ${shellEscape(marker)}; ` +
-    `cat ${shellEscape(exitFile)} 2>/dev/null || echo 'RUNNING'`;
+    `echo ${shellEscape(marker)}; echo "$x"`;
   const output = await sshExec(workspaceName, command, timeout, userId, POLL_EXEC_MAX_BUFFER);
   // Use lastIndexOf as a belt-and-suspenders guard: even in the pathological
   // case where Claude's output echoed the exact nonce, the real marker is
@@ -2861,14 +2899,8 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
   // Exit file was archived to .prev above; rm -f is idempotent as a second
   // layer in case the archive SSH failed.
   remoteCmd += `rm -f ${shellEscape(exitFile)} && `;
-  remoteCmd += `${claudeCmd} > ${shellEscape(outputFile)} 2>&1; `;
-  remoteCmd += `echo $? > ${shellEscape(exitFile)}`;
-  // The mcp-config file (see mcpConfigFile above) is only needed for `claude`'s
-  // own startup; clean it up once it's exited so the token(s) inside it don't
-  // sit on disk for the rest of the task's lifetime.
-  if (mcpConfigFile) {
-    remoteCmd += `; rm -f ${shellEscape(mcpConfigFile)}`;
-  }
+  // The rest — running claude and recording its exit — is appended once the run
+  // has its turn id, which tags both files (see runHeader / ownExit).
 
   console.log('[claude-executor] Launching on workspace:', task.workspace_name);
   console.log('[claude-executor] Project dir:', (task.worktree_path || task.project_dir) || '(none - home dir)');
@@ -2945,7 +2977,9 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
     // per turn and the agent re-emits it if it still needs one. Clearing here
     // (rather than only in the wake poller) is what makes a user reply
     // implicitly cancel the wake.
-    clearTaskWake(task.id);
+    // Compacting is the exception: it only shortens the session, and its turn
+    // cannot re-arm anything, so the wake-up stays for afterwards.
+    if (!isCompact) clearTaskWake(task.id);
     // The code is about to change: an audit still running is about code that will
     // not exist. It is recorded as cancelled and redone at the next pass/partial.
     cancelAudit(task.id, 'code is changing');
@@ -2964,7 +2998,19 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
       role: 'implementer',
       claudeSessionId: task.claude_session_id ?? null,
     });
+    remoteCmd += `echo ${shellEscape(runHeader(implementerTurn.id))} > ${shellEscape(outputFile)}; `;
+    remoteCmd += `${claudeCmd} >> ${shellEscape(outputFile)} 2>&1; `;
+    remoteCmd += `echo "$? ${implementerTurn.id}" > ${shellEscape(exitFile)}`;
+    // The mcp-config file (see mcpConfigFile above) is only needed for `claude`'s
+    // own startup; clean it up once it's exited so the token(s) inside it don't
+    // sit on disk for the rest of the task's lifetime.
+    if (mcpConfigFile) {
+      remoteCmd += `; rm -f ${shellEscape(mcpConfigFile)}`;
+    }
     taskActivity.set(task.id, { timestamp: new Date().toISOString(), summary: 'Starting Claude session' });
+
+    // An interrupt's kill of the previous run would hit this one as well.
+    await pendingKills.get(task.id);
 
     // Archive the previous run's output/exit to .prev before spawning SSH.
     // Archiving (not deleting) preserves the prior turn's content for forensic
@@ -2977,24 +3023,29 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
         15000, task.user_id,
       );
     } catch {
-      // Non-fatal — the remote command will also overwrite
+      // Non-fatal — the remote command will also overwrite, and the poller
+      // ignores output that does not start with this run's header.
+    }
+
+    // accountAuth.env carries the pinned token for local launches, which is
+    // why it is passed by inheritance rather than written to a shared /tmp.
+    const isLocal = isLocalWorkspace(task.workspace_name);
+    const launchEnv = isLocal ? accountAuth.env ?? { ...process.env } : await buildCoderEnv(task.user_id);
+
+    // Interrupted or cancelled while preparing: there was no process to kill yet,
+    // so spawning now would leave one running behind a task that says it is idle.
+    if (!isCurrentRun(task.id, implementerTurn.id)) {
+      console.log(`[claude-executor] Task ${task.id} was stopped while launching; not starting Claude`);
+      accountAuth.cleanup?.();
+      if (mcpConfigFile) cleanupMcpConfigFile(task.workspace_name, mcpConfigFile, task.user_id);
+      return;
     }
 
     // Spawn the claude process — locally if the task targets this workspace,
     // otherwise via coder ssh so it runs inside the remote workspace.
-    const sshProcess = isLocalWorkspace(task.workspace_name)
-      ? spawn('bash', ['-c', remoteCmd], {
-          // accountAuth.env carries the pinned token for local launches, which is
-          // why it is passed by inheritance rather than written to a shared /tmp.
-          env: accountAuth.env ?? { ...process.env },
-          stdio: 'ignore',
-          detached: true,
-        })
-      : spawn('coder', coderSshArgs(task.workspace_name, remoteCmd), {
-          env: await buildCoderEnv(task.user_id),
-          stdio: 'ignore',
-          detached: true,
-        });
+    const sshProcess = isLocal
+      ? spawn('bash', ['-c', remoteCmd], { env: launchEnv, stdio: 'ignore', detached: true })
+      : spawn('coder', coderSshArgs(task.workspace_name, remoteCmd), { env: launchEnv, stdio: 'ignore', detached: true });
 
     // A ChildProcess that fails to spawn (coder/bash missing from PATH, ENOMEM,
     // EMFILE) emits 'error' on a later tick. With no listener Node treats it as
@@ -3006,6 +3057,7 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
       // The launch command never ran, so its in-band `rm` never will either.
       accountAuth.cleanup?.();
       if (mcpConfigFile) cleanupMcpConfigFile(task.workspace_name, mcpConfigFile, task.user_id);
+      if (!isCurrentRun(task.id, implementerTurn.id)) return;
       activeProcesses.delete(task.id);
       stopPolling(task.id);
       addMessage(task.id, 'system', `Error: failed to start Claude process: ${(err as Error).message}`);
@@ -3229,10 +3281,17 @@ function killTaskProcess(
   // remote `claude` process dies (detached/background). Pkill on the
   // workspace using the unique session-id to scope precisely to this task.
   if (workspaceName && claudeSessionId) {
-    const pattern = claudeSessionId.replace(/[^a-zA-Z0-9-]/g, '');
-    if (pattern.length >= 8) {
-      sshExec(workspaceName, `pkill -f ${pattern} || true`, 10000, userId)
-        .catch(err => console.error(`[kill] Remote pkill failed for task ${taskId}:`, (err as Error).message?.slice(0, 120)));
+    const sid = claudeSessionId.replace(/[^a-zA-Z0-9-]/g, '');
+    if (sid.length >= 8) {
+      // [x]yz matches "xyz" but not itself, so the shell running this survives to
+      // wait (up to 5 s) until the process is gone and stops using the session.
+      const pattern = shellEscape(`[${sid[0]}]${sid.slice(1)}`);
+      const kill = sshExec(workspaceName,
+        `pkill -f ${pattern}; i=0; while [ $i -lt 10 ] && pgrep -f ${pattern} > /dev/null; do sleep 0.5; i=$((i+1)); done; true`,
+        15000, userId)
+        .catch(err => console.error(`[kill] Remote pkill failed for task ${taskId}:`, (err as Error).message?.slice(0, 120)))
+        .finally(() => { if (pendingKills.get(taskId) === kill) pendingKills.delete(taskId); });
+      pendingKills.set(taskId, kill);
     }
   }
 }
@@ -3284,10 +3343,10 @@ export async function reconnectWorkingTasks(): Promise<void> {
         // SSH process is gone — check if it finished (exit code file exists)
         try {
           const exitFile = remoteExitCodePath(task.id);
-          const exitCheck = await sshExec(task.workspace_name,
+          const exitCheck = ownExit(await sshExec(task.workspace_name,
             `cat ${shellEscape(exitFile)} 2>/dev/null || echo 'NO_EXIT'`,
             15000, task.user_id,
-          );
+          ), activeImplementerTurnId(task.id), 'NO_EXIT');
 
           if (exitCheck !== 'NO_EXIT') {
             console.log(`[recovery] Task "${task.title}" finished while server was down (exit: ${exitCheck})`);
@@ -3479,6 +3538,8 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
       return;
     }
 
+    if (event.type === 'cpm_run') return; // CPM's own first line, see runHeader
+
     try {
       processEvent(task.id, event);
 
@@ -3520,7 +3581,7 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
         }
       }
 
-      if (event.type === 'result') {
+      if (event.type === 'result' && !isHousekeepingResult(event, compactRun)) {
         // Rewritten too: a compaction failure reported as is_error:true flows
         // from here into finalizeTask as "Error: <raw>", which would show the
         // dead-end env-var advice this rewrite exists to suppress.
@@ -3561,6 +3622,15 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
     }
   };
 
+  // stopPolling cannot stop a poll that is already waiting for the workspace, so
+  // each one checks on its return that its run is still the task's current one.
+  const abandoned = (): boolean => {
+    if (isCurrentRun(task.id, turnId)) return false;
+    clearInterval(interval); // this poller's own — the map may hold the next run's
+    if (activePollers.get(task.id) === interval) activePollers.delete(task.id);
+    return true;
+  };
+
   const poll = async () => {
     if (polling) return;  // Previous poll still in flight — skip
     polling = true;
@@ -3568,11 +3638,21 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
       const outputFile = remoteOutputPath(task.id);
       const exitFile = remoteExitCodePath(task.id);
 
-      const { jsonPart, exitPart, truncated } = await pollOutputAndExit(
+      let { jsonPart, exitPart, truncated } = await pollOutputAndExit(
         task.workspace_name, outputFile, exitFile, linesRead, undefined, task.user_id,
       );
+      if (abandoned()) return;
 
       consecutiveErrors = 0;
+      exitPart = ownExit(exitPart, turnId, 'RUNNING');
+
+      // The previous run's file, still there because archiving it failed and this
+      // run has not started writing yet. (A reconnect passes no turn id: its file
+      // may predate the header.)
+      if (!wiped && linesRead === 0 && implementerTurnId && jsonPart.trim() && !jsonPart.startsWith(runHeader(implementerTurnId))) {
+        jsonPart = '';
+        truncated = false;
+      }
 
       if (isUnreadableOversizedLine(jsonPart, truncated)) {
         console.warn(`[claude-poller] Task ${task.id}: stream event larger than ${POLL_MAX_CHUNK_BYTES} bytes — skipping it to keep the stream moving`);
@@ -3623,7 +3703,7 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
           let hasValidEvent = false;
           for (const line of allLines) {
             if (!line.trim()) continue;
-            try { JSON.parse(line); hasValidEvent = true; break; } catch { continue; }
+            try { if (JSON.parse(line).type === 'cpm_run') continue; hasValidEvent = true; break; } catch { continue; }
           }
           if (!hasValidEvent) {
             // Do NOT advance linesRead and do NOT wipe — leaving linesRead put
@@ -3669,7 +3749,7 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
       if (resultSeen && !finalized && !truncated) {
         finalized = true;
         console.log(`[claude-poller] Task ${task.id} finalized via result event`);
-        finalizeTask(task, resultError);
+        finalizeTask(task, resultError, turnId);
       } else if (streamDone && !finalized) {
         const exitCode = parseInt(exitPart, 10);
         if (isNaN(exitCode)) {
@@ -3719,6 +3799,7 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
         processQueue(task.workspace_id).catch(() => {});
       }
     } catch (err) {
+      if (abandoned()) return;
       consecutiveErrors++;
       lastPollError = (err as Error).message?.slice(0, 300) || String(err);
       console.log(`[claude-poller] Error polling task ${task.id} (${consecutiveErrors}):`, lastPollError.slice(0, 100));
@@ -3747,9 +3828,12 @@ function startFilePolling(task: Task, implementerTurnId?: string | null, compact
  * Called after the implementer turn completes successfully. Decides whether
  * to launch the reviewer or transition directly to awaiting_feedback.
  */
-async function onImplementerTurnComplete(task: Task): Promise<void> {
+async function onImplementerTurnComplete(task: Task, turnId?: string | null): Promise<void> {
   const current = getTask(task.id);
   if (!current) return;
+  // Checked after every wait below: the task stays `working` meanwhile, so the
+  // user can interrupt it and start the next turn, which is not ours to settle.
+  const superseded = () => turnId != null && !isCurrentRun(task.id, turnId);
 
   // Consume the implementer's FINDING_REPORT before ANY early return below.
   // Findings handed to it sit in state 'fixing', which the UI treats as decided:
@@ -3769,6 +3853,7 @@ async function onImplementerTurnComplete(task: Task): Promise<void> {
     if (current.worktree_path && await worktreeHasChanges(current.worktree_path, current.workspace_name, current.user_id)) {
       await verifyTurnTests(current, 'tests');
     }
+    if (superseded()) return;
     // settleWithUnresolvedFindings clears review_loop_count, which matters here:
     // a manual review on an auto-review-off task increments it and its exempted
     // fix turn ends on exactly this path, so without the reset the next failing
@@ -3790,6 +3875,7 @@ async function onImplementerTurnComplete(task: Task): Promise<void> {
   }
 
   const hasChanges = await worktreeHasChanges(current.worktree_path, current.workspace_name, current.user_id);
+  if (superseded()) return;
 
   if (!hasChanges) {
     // Worktree clean — skip review (discussion/speccing turn or stuck loop)
@@ -3816,6 +3902,7 @@ async function onImplementerTurnComplete(task: Task): Promise<void> {
     console.error(`[auto-review] Proof re-check failed for task ${task.id}:`, (err as Error).message?.slice(0, 200));
     return null;
   });
+  if (superseded()) return;
   if (recheck && recheck.stillFailing.length > 0) {
     addMessage(task.id, 'system',
       `The implementer reported ${recheck.stillFailing.length === 1 ? 'a finding' : 'findings'} fixed, but the reviewer's failing ` +
@@ -4308,7 +4395,7 @@ async function launchReviewerOnTask(task: Task, opts: ReviewLaunchOpts = {}): Pr
   // pass — and no reviewer turn is spent on proofs nobody can execute.
   if (profile) {
     const env = await checkTestEnvironment(task, profile, true);
-    if (interruptedReviews.has(task.id)) {
+    if (reviewSuperseded(task.id, turn.id)) {
       completeTaskTurn(turn.id);
       reviewContexts.delete(turn.id);
       return;
@@ -4333,7 +4420,7 @@ async function launchReviewerOnTask(task: Task, opts: ReviewLaunchOpts = {}): Pr
   // The user may have interrupted while verification ran (the request that
   // started the review has long since returned). interruptReviewer already
   // settled the task and closed the turn — don't start a reviewer over that.
-  if (interruptedReviews.has(task.id)) {
+  if (reviewSuperseded(task.id, turn.id)) {
     completeTaskTurn(turn.id);
     reviewContexts.delete(turn.id);
     return;
@@ -4664,7 +4751,7 @@ function startReviewerPolling(task: Task, turnId: string, reviewerSessionId: str
       // User interrupted this reviewer — interruptReviewer already settled the
       // task to awaiting_feedback. Bail without finalizing so we don't route a
       // stale verdict over that state.
-      if (interruptedReviews.has(task.id)) {
+      if (reviewSuperseded(task.id, turnId)) {
         finalized = true;
         stopPolling(pollKey);
         return;
@@ -4752,7 +4839,7 @@ function finalizeReviewer(
 
   // The user interrupted the reviewer between this poll being scheduled and now.
   // interruptReviewer has already settled the task — don't route the verdict.
-  if (interruptedReviews.has(task.id)) return;
+  if (reviewSuperseded(task.id, turnId)) return;
 
   // The repair round only re-emits test files; there is no verdict in it to parse.
   if (phase === 'repair') {
@@ -4827,6 +4914,7 @@ function finalizeReviewer(
 
 function failReview(task: Task, turnId: string, err: unknown): void {
   reviewContexts.delete(turnId);
+  if (reviewSuperseded(task.id, turnId)) return;
   const msg = (err as Error)?.message?.slice(0, 200) || 'unknown error';
   console.error(`[auto-review] Review failed for task ${task.id}:`, msg);
   completeTaskTurn(turnId, 'fail', `Review verification failed: ${msg}`);
@@ -4865,7 +4953,7 @@ async function completeReview(
     deadline: Date.now() + PROOF_BUDGET_MS,
   });
   // Verification runs tests over ssh — long enough for the user to have interrupted.
-  if (interruptedReviews.has(task.id)) return;
+  if (reviewSuperseded(task.id, turnId)) return;
 
   const broken = repairable(verified);
   if (broken.length > 0) {
@@ -4892,7 +4980,7 @@ async function completeReview(
     return;
   }
   const envProblem = await reviewEnvironmentProblem(task, profile, verified);
-  if (interruptedReviews.has(task.id)) return;
+  if (reviewSuperseded(task.id, turnId)) return;
   routeVerifiedReview(task, turnId, decision, 'proof', verified, profile, envProblem);
 }
 
@@ -4930,12 +5018,12 @@ async function finishRepair(task: Task, turnId: string, text: string): Promise<v
   const files = extractProofFiles(text);
   const { issues } = assignRepairFiles(idxs.map(i => pending.verified[i].issue), files);
   const reverified = await verifyProofs({ issues, files, profile, io: makeProofIO(workspaceExec(task), task.worktree_path!, profile), deadline: Date.now() + PROOF_BUDGET_MS });
-  if (interruptedReviews.has(task.id)) return;
+  if (reviewSuperseded(task.id, turnId)) return;
 
   const merged = pending.verified.slice();
   idxs.forEach((i, n) => { merged[i] = reverified[n]; });
   const envProblem = await reviewEnvironmentProblem(task, profile, merged);
-  if (interruptedReviews.has(task.id)) return;
+  if (reviewSuperseded(task.id, turnId)) return;
   routeVerifiedReview(task, turnId, pending.decision, 'proof', merged, profile, envProblem);
 }
 
@@ -5575,7 +5663,7 @@ function fireCheckpoint(taskId: string): void {
  * shell holds the stdout pipe open). We kill the lingering SSH process so the
  * remote command isn't stranded, then move the task forward.
  */
-export function finalizeTask(task: Task, resultError: string | null): void {
+export function finalizeTask(task: Task, resultError: string | null, turnId?: string | null): void {
   completeImplementerTurn(task.id);
   const db = getDb();
   // Read the latest ssh_pid before we clear it, so killTaskProcess can target it.
@@ -5605,8 +5693,9 @@ export function finalizeTask(task: Task, resultError: string | null): void {
       // The implementer's turn is over: bring its preview up to date. Fire-and-
       // forget — whatever the preview does must not hold up what follows.
       firePreviewRestart(task.id);
-      onImplementerTurnComplete(task).catch(err => {
+      onImplementerTurnComplete(task, turnId).catch(err => {
         console.error(`[auto-review] Error in post-implementer hook for task ${task.id}:`, (err as Error).message?.slice(0, 200));
+        if (turnId && !isCurrentRun(task.id, turnId)) return;
         setActiveTaskTurnRole(task.id, null);
         updateTaskStatus(task.id, 'awaiting_feedback');
         fireCheckpoint(task.id);
@@ -5634,6 +5723,28 @@ function extractResultText(event: { [key: string]: unknown }): string {
       .join('\n');
   }
   return '';
+}
+
+/**
+ * Is this `result` the end of a turn the CLI took on its own, rather than of the
+ * prompt CPM sent?
+ *
+ * One `claude -p` run can emit several results. When a run is killed with a
+ * background command still going, the next `--resume` first takes a small turn
+ * about that lost command, ends it with an empty result about a second after
+ * starting, and only then begins on the prompt. Reading that as the end of the turn
+ * marked the task idle and stopped the poller while Claude worked on for up to an
+ * hour, unread — its [WAKE] included.
+ *
+ * The CLI marks these with `origin.kind: "task-notification"` (seen on 2.1.335 and
+ * 2.1.358). A CLI too old to send `origin` is recognised by the shape: no turns, no
+ * text, no error. /compact ends in just that shape, hence `compactRun`. Skipping one
+ * too many is safe: the run then settles on its exit code.
+ */
+export function isHousekeepingResult(event: { [key: string]: unknown }, compactRun = false): boolean {
+  const origin = event.origin as { kind?: string } | undefined;
+  if (origin) return origin.kind === 'task-notification';
+  return !compactRun && event.num_turns === 0 && !event.is_error && !extractResultText(event);
 }
 
 export const CONTEXT_WINDOW_ERROR_PREFIX = 'context_window_exceeded:';
@@ -5788,6 +5899,7 @@ async function processRemainingOutput(task: Task): Promise<{ resultSeen: boolean
       if (!line.trim()) continue;
       try {
         const event = JSON.parse(line);
+        if (event.type === 'cpm_run') continue;
         stagedStreamEvents.push(event);
 
         if (event.type === 'assistant' && event.message?.content) {
@@ -5797,7 +5909,7 @@ async function processRemainingOutput(task: Task): Promise<{ resultSeen: boolean
             lastStagedText = turnText;
           }
         }
-        if (event.type === 'result') {
+        if (event.type === 'result' && !isHousekeepingResult(event)) {
           const fatal = extractFatalError(event);
           const resultText = stripImplementerMarkers(task.id, extractResultText(event));
           const cost = typeof event.total_cost_usd === 'number' ? event.total_cost_usd as number : undefined;
@@ -5838,6 +5950,8 @@ async function processRemainingOutput(task: Task): Promise<{ resultSeen: boolean
       deleteCurrentSessionAssistantMessages(task.id, turnId);
       for (const m of stagedMessages) {
         addMessage(task.id, 'assistant', m.text, { cost: m.cost, turnId });
+        // As in the live poller, and before the caller settles the task.
+        parseWakeRequestForTask(task, m.text);
       }
       if (stagedInputTokens > 0 || stagedOutputTokens > 0 || stagedCacheReadTokens > 0 || stagedCacheCreationTokens > 0) {
         addTokenUsage(task.id, stagedInputTokens, stagedOutputTokens, stagedCacheReadTokens, stagedCacheCreationTokens);
@@ -5976,6 +6090,17 @@ const WAKE_PROBE_BACKOFF_MS = 5 * 60 * 1000;
 /** taskId → epoch ms before which the sentinel must not be probed again. */
 const wakeProbeBackoff = new Map<string, number>();
 
+/** Wake-ups being fired right now, so an overlapping tick (or a second "Wake now") can't fire one twice. */
+const wakesFiring = new Set<string>();
+
+/** How long to wait before trying again after a wake-up could not start its turn. */
+const WAKE_RETRY_MS = 5 * 60_000;
+
+/** When each due wake-up was first held back because the task's last Claude process was still running. */
+const wakeHeldSince = new Map<string, number>();
+/** Hold a due wake-up back for at most this long. */
+const WAKE_HOLD_MAX_MS = 10 * 60_000;
+
 const WAKE_UNIT_MS: Record<string, number> = {
   s: 1000, sec: 1000, secs: 1000, second: 1000, seconds: 1000,
   m: 60_000, min: 60_000, mins: 60_000, minute: 60_000, minutes: 60_000,
@@ -6108,7 +6233,10 @@ export async function processPendingWakes(): Promise<void> {
       // wake itself. Nothing to do but stay out of the way.
       if (task.status !== 'awaiting_feedback') continue;
 
+      if (wakesFiring.has(task.id)) continue;
+
       if (task.wake_count >= MAX_AUTO_WAKES) {
+        emitWakesPaused(task.id); // before the wake it reports on is cleared
         clearTaskWake(task.id);
         addMessage(task.id, 'system',
           `Automatic wake-ups paused after ${MAX_AUTO_WAKES} in a row without a reply. Send a message to let the agent keep checking.`);
@@ -6143,28 +6271,84 @@ export async function processPendingWakes(): Promise<void> {
         continue;
       }
 
-      // Consume the wake before resuming, not after. If the resume throws or
-      // races a status change we lose one wake-up; if we deferred this, a
-      // failing resume would retry every tick forever.
-      clearTaskWake(task.id);
-      incrementTaskWakeCount(task.id);
+      // The turn that armed this may have left its process running (Claude waits
+      // for background commands, then takes one more turn). Let it finish.
+      if (await sessionStillRunning(task)) {
+        const since = wakeHeldSince.get(task.id) ?? Date.now();
+        wakeHeldSince.set(task.id, since);
+        if (Date.now() - since < WAKE_HOLD_MAX_MS) {
+          console.log(`[wake] Task ${task.id} due but its last Claude process is still running — retrying next tick`);
+          continue;
+        }
+      }
+      wakeHeldSince.delete(task.id);
+
       const count = task.wake_count + 1;
-      const remaining = Math.max(0, MAX_AUTO_WAKES - count);
       const reason = fileReady && task.wake_file
         ? `\`${task.wake_file}\` appeared`
         : 'the timer you set elapsed';
-
-      addMessage(task.id, 'system',
-        `⏰ Automatic wake-up ${count}/${MAX_AUTO_WAKES} — ${fileReady && task.wake_file ? `${task.wake_file} appeared` : 'timer elapsed'}.` +
-        (task.wake_note ? ` ${task.wake_note}` : ''));
-
-      const fresh = getTask(task.id);
-      if (!fresh || fresh.status !== 'awaiting_feedback') continue;
       console.log(`[wake] Resuming task ${task.id} (${count}/${MAX_AUTO_WAKES}) — ${reason}`);
-      await resumeTask(fresh, buildWakeNudge(task, reason, remaining));
+      await fireWake(task, reason,
+        `⏰ Automatic wake-up ${count}/${MAX_AUTO_WAKES} — ${fileReady && task.wake_file ? `${task.wake_file} appeared` : 'timer elapsed'}.`);
     } catch (err) {
       console.error(`[wake] Error processing wake for task ${task.id}:`, (err as Error).message?.slice(0, 200));
     }
+  }
+}
+
+/**
+ * Is a Claude process of this task's session still alive on the workspace? Gives
+ * one that is just exiting a few seconds. "No" when the workspace can't be asked:
+ * the resume then reports the real problem.
+ */
+async function sessionStillRunning(task: Task): Promise<boolean> {
+  const sid = task.claude_session_id?.replace(/[^a-zA-Z0-9-]/g, '');
+  if (!sid) return false;
+  // Only processes started on the session, not ones that merely mention its id.
+  const pattern = shellEscape(`-(resume|session-id) '?${sid}`);
+  try {
+    const out = await sshExec(task.workspace_name,
+      `i=0; while pgrep -f -- ${pattern} > /dev/null; do [ $i -ge 10 ] && { echo CPM_SESSION_ALIVE; break; }; i=$((i+1)); sleep 0.5; done`,
+      20000, task.user_id);
+    return out.includes('CPM_SESSION_ALIVE');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resume a task for its armed wake-up. Returns false when that is already under
+ * way or the task moved on.
+ *
+ * The wake stays armed until its turn has started (launchTask clears it then) or
+ * is safely queued, so a CPM that dies in between fires it again instead of
+ * forgetting it. If the resume throws, nothing has started: it is re-armed for
+ * later rather than dropped — wake_count bounds the attempts.
+ */
+async function fireWake(task: Task, reason: string, notice: string): Promise<boolean> {
+  if (wakesFiring.has(task.id)) return false;
+  wakesFiring.add(task.id);
+  try {
+    incrementTaskWakeCount(task.id);
+    addMessage(task.id, 'system', notice + (task.wake_note ? ` ${task.wake_note}` : ''));
+    const fresh = getTask(task.id);
+    if (!fresh || fresh.status !== 'awaiting_feedback') return false;
+    try {
+      await resumeTask(fresh, buildWakeNudge(task, reason, Math.max(0, MAX_AUTO_WAKES - (task.wake_count + 1))));
+      if (getTask(task.id)?.wake_at === task.wake_at) clearTaskWake(task.id);
+      return true;
+    } catch (err) {
+      const msg = (err as Error).message?.slice(0, 200) || String(err);
+      console.error(`[wake] Could not resume task ${task.id}:`, msg);
+      if (getTask(task.id)?.status === 'awaiting_feedback') {
+        // Without the file: it may exist already, and would fire again at once.
+        setTaskWake(task.id, new Date(Date.now() + WAKE_RETRY_MS).toISOString(), task.wake_note, null);
+        addMessage(task.id, 'system', `The wake-up could not start the agent (${msg}). Trying again in ${WAKE_RETRY_MS / 60_000} minutes.`);
+      }
+      return false;
+    }
+  } finally {
+    wakesFiring.delete(task.id);
   }
 }
 
@@ -6175,14 +6359,7 @@ export async function processPendingWakes(): Promise<void> {
 export async function wakeTaskNow(taskId: string): Promise<boolean> {
   const task = getTask(taskId);
   if (!task || !task.wake_at || task.status !== 'awaiting_feedback') return false;
-  clearTaskWake(task.id);
-  incrementTaskWakeCount(task.id);
-  const remaining = Math.max(0, MAX_AUTO_WAKES - (task.wake_count + 1));
-  addMessage(task.id, 'system', `⏰ Wake-up triggered manually.${task.wake_note ? ` ${task.wake_note}` : ''}`);
-  const fresh = getTask(task.id);
-  if (!fresh || fresh.status !== 'awaiting_feedback') return false;
-  await resumeTask(fresh, buildWakeNudge(task, 'the user asked to check now', remaining));
-  return true;
+  return fireWake(task, 'the user asked to check now', '⏰ Wake-up triggered manually.');
 }
 
 let wakeTimer: NodeJS.Timeout | null = null;
@@ -6855,7 +7032,7 @@ function startTaskParticipantPolling(task: Task, participant: TaskParticipant, b
             taskActivity.set(pollKey, { timestamp: now, summary: `Using ${block.name || 'tool'}` });
           }
         }
-      } else if (event.type === 'result') {
+      } else if (event.type === 'result' && !isHousekeepingResult(event)) {
         const fatal = extractFatalError(event);
         const resultText = extractResultText(event);
         if (!fatal && resultText && resultText !== lastSavedMessageText) {

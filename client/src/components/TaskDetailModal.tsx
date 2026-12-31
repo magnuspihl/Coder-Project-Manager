@@ -64,6 +64,7 @@ import {
   previewInstallFailed,
 } from '../api/client';
 import { playChime } from '../utils/chime';
+import { displayStatus, startedNeedingUser, statusLabel } from '../utils/taskStatus';
 import { playListenChime } from '../utils/listenChime';
 import RateLimitBanner from './RateLimitBanner';
 import { useDraft } from '../hooks/useDraft';
@@ -306,6 +307,7 @@ const STATUS_COLORS: Record<string, string> = {
   awaiting_feedback: 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-400',
   completed: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
   failed: 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400',
+  sleeping: 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300',
   cancelled: 'bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400',
 };
 
@@ -578,10 +580,10 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
       const { task: newTask, messages: newMessages, participants: newParticipants, attachments: newAttachments, turns: newTurns, taskRequests: newTaskRequests, findings: newFindings, checkpoints: newCheckpoints, audit: newAudit } = await getTaskDetail(taskId);
       setTaskRequests(newTaskRequests || []);
       setAudit(newAudit ?? null);
-      if (prevStatusRef.current && prevStatusRef.current !== 'awaiting_feedback' && newTask.status === 'awaiting_feedback') {
+      if (startedNeedingUser(prevStatusRef.current, displayStatus(newTask))) {
         playChime();
       }
-      prevStatusRef.current = newTask.status;
+      prevStatusRef.current = displayStatus(newTask);
       taskStatusRef.current = newTask.status;
       const taskJson = JSON.stringify(newTask);
       // Drop this response's task row if an edit landed while it was in flight;
@@ -2514,9 +2516,12 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
                   </h2>
                 )}
                 <div className="flex items-center gap-2 mt-1 flex-wrap">
-                  <span className={`text-xs px-2 py-0.5 rounded-full ${STATUS_COLORS[task.status] || ''}`}>
-                    {task.status.replace('_', ' ')}
+                  <span className={`text-xs px-2 py-0.5 rounded-full ${STATUS_COLORS[displayStatus(task)] || ''}`}>
+                    {statusLabel(displayStatus(task))}
                   </span>
+                  {displayStatus(task) === 'sleeping' && (
+                    <span className="text-xs text-indigo-600 dark:text-indigo-400" title={task.wake_note || undefined}>⏰ {timeUntil(task.wake_at!)}</span>
+                  )}
                   <span className="text-xs text-gray-400 dark:text-gray-500">{task.workspace_name}</span>
                   {/* Model is switchable mid-task: each turn is a fresh
                       `--resume` invocation and a session's transcript records the

@@ -202,6 +202,8 @@ function buildServer(ctx: AuthCtx): McpServer {
         id: t.id,
         title: t.title,
         status: t.status,
+        // Set while an awaiting_feedback task is asleep: it resumes by itself.
+        wake_at: t.wake_at,
         prompt: t.prompt,
         position: t.position,
         model: t.model,
@@ -286,7 +288,7 @@ function buildServer(ctx: AuthCtx): McpServer {
   server.registerTool(
     'list_task_events',
     {
-      description: 'List the webhook events CPM recorded for a task (task.created, task.status_changed, task.review_finished, task.deleted), oldest first, in exactly the envelope format CPM POSTs to webhook receivers: { id, type, created_at, data }. data.sequence is a per-task counter that increases by 1 per event; pass the last sequence you processed as since_sequence to catch up after missing deliveries (e.g. a receiver that was down). Events are kept for 30 days. Metadata only — no prompt or message text.',
+      description: 'List the webhook events CPM recorded for a task (task.created, task.status_changed, task.review_finished, task.wakes_paused, task.deleted), oldest first, in exactly the envelope format CPM POSTs to webhook receivers: { id, type, created_at, data }. data.sequence is a per-task counter that increases by 1 per event; pass the last sequence you processed as since_sequence to catch up after missing deliveries (e.g. a receiver that was down). Events are kept for 30 days. Metadata only — no prompt or message text.',
       inputSchema: {
         task_id: z.string().describe('Task ID'),
         since_sequence: z.number().int().min(0).optional().describe('Return only events with data.sequence greater than this (default 0 = all)'),

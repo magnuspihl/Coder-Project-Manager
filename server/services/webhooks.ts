@@ -27,6 +27,7 @@ export const TASK_EVENT_TYPES = [
   'task.created',
   'task.status_changed',
   'task.review_finished',
+  'task.wakes_paused',
   'task.deleted',
 ] as const;
 export type TaskEventType = typeof TASK_EVENT_TYPES[number];
@@ -286,12 +287,16 @@ interface TaskSnapshot {
   review_loop_count: number;
   source: string | null;
   auto_review: number;
+  wake_at: string | null;
+  wake_file: string | null;
+  wake_note: string | null;
+  wake_count: number;
 }
 
 function loadTask(taskId: string): TaskSnapshot | undefined {
   return getDb().prepare(
     `SELECT id, workspace_id, workspace_name, title, status, failed_reason, active_turn_role,
-            review_loop_count, source, auto_review
+            review_loop_count, source, auto_review, wake_at, wake_file, wake_note, wake_count
      FROM tasks WHERE id = ?`,
   ).get(taskId) as TaskSnapshot | undefined;
 }
@@ -382,6 +387,9 @@ export function emitTaskStatusChanged(taskId: string, oldStatus: string, newStat
     const task = loadTask(taskId);
     if (!task) return;
     const turn = latestTurn(taskId);
+    // Every path that ends a turn arms the wake before it sets the status, so
+    // the row read here already says whether the task is asleep.
+    const asleep = newStatus === 'awaiting_feedback' && !!task.wake_at;
     recordTaskEvent('task.status_changed', task, {
       old_status: oldStatus,
       new_status: newStatus,
@@ -391,6 +399,27 @@ export function emitTaskStatusChanged(taskId: string, oldStatus: string, newStat
       last_turn_ended: turn ? !!turn.completed_at : null,
       failed_reason: newStatus === 'failed' ? task.failed_reason : null,
       review_loop_count: task.review_loop_count,
+      asleep,
+      wake_at: asleep ? task.wake_at : null,
+      wake_file: asleep ? task.wake_file : null,
+    });
+  });
+}
+
+/**
+ * Called when the automatic wake-up cap stops a sleeping task, before its wake is
+ * cleared. The status does not change, so nothing else tells a subscriber that the
+ * task will not resume by itself any more.
+ */
+export function emitWakesPaused(taskId: string): void {
+  safely('task.wakes_paused', () => {
+    const task = loadTask(taskId);
+    if (!task) return;
+    recordTaskEvent('task.wakes_paused', task, {
+      status: task.status,
+      wake_count: task.wake_count,
+      wake_file: task.wake_file,
+      wake_note: task.wake_note,
     });
   });
 }
