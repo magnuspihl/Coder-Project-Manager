@@ -120,6 +120,7 @@ Coder Project Manager is a web application that provides a task queue and conver
 
 - Only **one task per workspace** can be in `working` state at a time.
 - When a task transitions to `completed`, the queue service automatically starts the next `queued` task for that workspace (if any).
+- Completing a task does not wait for other working tasks: each has its own worktree. The one exception is a task running directly in the main checkout (its worktree could not be created) — completion updates that checkout, so it is queued (`pending_complete`) until that task's turn ends.
 - When a user replies to an `awaiting_feedback` task, it transitions back to `working` and Claude resumes the session.
 - A `failed` task can be retried (re-queued) by the user.
 - Users can reorder `queued` tasks.

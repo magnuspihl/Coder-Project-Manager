@@ -15,7 +15,7 @@ import {
   deleteTask,
   setPendingComplete,
   resetTaskWakeCount,
-  getWorkingTask,
+  getCompletionBlocker,
   getWorkingTaskCount,
   getMaxConcurrent,
   getTaskParticipants,
@@ -408,7 +408,7 @@ function buildServer(ctx: AuthCtx): McpServer {
   server.registerTool(
     'complete_task',
     {
-      description: 'Mark a task awaiting feedback as completed. Runs the task\'s git completion (commit/merge) before finalizing. If another task is working on the same workspace, completion is deferred until the queue is idle and the task is flagged pending-complete. Completing an already-completed task is a no-op.',
+      description: 'Mark a task awaiting feedback as completed. Runs the task\'s git completion (commit/merge) before finalizing. Other tasks may keep working meanwhile; only if one is running directly in the main checkout (without its own worktree) is completion deferred until it finishes, with the task flagged pending-complete. Completing an already-completed task is a no-op.',
       inputSchema: { task_id: z.string().describe('Task ID') },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
@@ -439,16 +439,13 @@ function buildServer(ctx: AuthCtx): McpServer {
           return { code: 400, error: `Only tasks awaiting feedback can be completed (current status: ${fresh.status}).` };
         }
 
-        // Defer if another task is working this workspace. Worktrees are isolated
-        // per task, but all share one `.git`, so completion's fetch/push/ref
-        // updates can hit transient lock contention with a live agent's git
-        // activity. Queue it and auto-finalize once idle (see routes/tasks.ts for
-        // the full rationale).
-        const working = getWorkingTask(fresh.workspace_id);
-        if (working && working.id !== fresh.id) {
+        // Defer only for a task running directly in the main checkout (see
+        // getCompletionBlocker) — mirrors the REST handler.
+        const blocker = getCompletionBlocker(fresh);
+        if (blocker) {
           if (!fresh.pending_complete) {
             setPendingComplete(fresh.id, true);
-            addMessage(fresh.id, 'system', `Completion queued — will finalize after task "${working.title}" finishes on this workspace.`, { source: ctx.authSource, clientLabel: ctx.clientLabel });
+            addMessage(fresh.id, 'system', `Completion queued — will finalize after task "${blocker.title}" finishes, because it is running directly in the main checkout.`, { source: ctx.authSource, clientLabel: ctx.clientLabel });
           }
           return { code: 202 };
         }
