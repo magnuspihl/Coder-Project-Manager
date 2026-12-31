@@ -2443,7 +2443,7 @@ export async function withWorkspaceLock<T>(workspaceId: string, fn: () => Promis
  */
 export async function processQueue(workspaceId: string): Promise<void> {
   await withWorkspaceLock(workspaceId, async () => {
-    // Flush any tasks whose completion was deferred while a task was working.
+    // Flush tasks whose completion was deferred and is no longer blocked.
     let pending = getPendingCompletionTask(workspaceId);
     while (pending) {
       try {

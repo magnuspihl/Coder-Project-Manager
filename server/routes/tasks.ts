@@ -20,6 +20,7 @@ import {
   getTaskCostUsd,
   getTaskCostsByWorkspace,
   getWorkingTask,
+  getCompletionBlocker,
   getWorkingTaskCount,
   getMaxConcurrent,
   setPendingComplete,
@@ -644,21 +645,14 @@ router.post('/tasks/:taskId/complete', requireAuth, async (req: Request, res: Re
       return { code: 400, error: `Only tasks awaiting feedback can be completed (current status: ${fresh.status}).` };
     }
 
-    // If another task is actively working on this workspace, defer completion
-    // until the queue is idle. Even though each task has its own worktree, all
-    // worktrees share ONE `.git` (object store + ref namespace), and completion
-    // hits it hard: it fetches, pushes the task branch, merges the PR into the
-    // default branch, and does a best-effort ff-pull of the shared main checkout
-    // (task.project_dir). Running those ref/lock-heavy ops concurrently with a
-    // live agent's git activity in another worktree risks transient "cannot lock
-    // ref" failures — the exact spurious completion errors we want to avoid. So
-    // we queue it and auto-finalize once the workspace is idle (see
-    // processQueue's pending_complete flush).
-    const working = getWorkingTask(fresh.workspace_id);
-    if (working && working.id !== fresh.id) {
+    // Other working tasks don't matter as long as they run in their own worktree.
+    // Only one running directly in the main checkout makes completion wait; it is
+    // then finalized by processQueue's pending_complete flush.
+    const blocker = getCompletionBlocker(fresh);
+    if (blocker) {
       if (!fresh.pending_complete) {
         setPendingComplete(fresh.id, true);
-        addMessage(fresh.id, 'system', `Completion queued — will finalize after task "${working.title}" finishes on this workspace.`, { source: req.authSource, clientLabel: req.clientLabel });
+        addMessage(fresh.id, 'system', `Completion queued — will finalize after task "${blocker.title}" finishes, because it is running directly in the main checkout.`, { source: req.authSource, clientLabel: req.clientLabel });
       }
       return { code: 202 };
     }
