@@ -84,6 +84,9 @@ before(async () => {
     app.use('/api', taskRoutes);
     app.post('/mcp', requireAuth, handleMcpRequest);
     await new Promise<void>(r => { server = app.listen(0, '127.0.0.1', () => r()); });
+    // The tests run git synchronously between requests. On a busy machine that outlasts the 5 s after which the
+    // server drops an idle connection, and a request sent at that moment fails with ECONNRESET.
+    server.keepAliveTimeout = 0;
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   } catch (err) {
     loadError = err as Error; // e.g. better-sqlite3's native module isn't built in this checkout
@@ -170,7 +173,11 @@ dbTest('completion succeeds when a working task briefly holds a git lock in the 
   const lock = join(repo, '.git', 'refs', 'remotes', 'origin', 'main.lock');
   rmSync(failedFetches, { force: true });
   writeFileSync(lock, '');
-  const timer = setInterval(() => { if (existsSync(failedFetches)) rmSync(lock, { force: true }); }, 20);
+  const timer = setInterval(() => {
+    if (!existsSync(failedFetches)) return;
+    rmSync(lock);
+    clearInterval(timer); // once: the next lock of this name is git's own, and deleting that breaks its fetch
+  }, 20);
   try {
     assert.equal(await complete(id), 200, log(id));
   } finally {
