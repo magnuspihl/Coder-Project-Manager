@@ -1,7 +1,7 @@
 import { spawn, execFile, ChildProcess } from 'child_process';
 import { createReadStream, createWriteStream, promises as fsPromises } from 'fs';
 import { randomUUID } from 'crypto';
-import { updateTaskStatus, addMessage, addTokenUsage, recordContextTokens, getMessages, getNextQueuedTask, getWorkingTask, getWorkingTaskCount, getMaxConcurrent, getTask, deleteCurrentSessionAssistantMessages, updateMessageCost, buildTaskParticipantContext, buildTaskMentionInstruction, updateTaskParticipantProjectDir, getTaskParticipants, getTaskParticipant, setPendingComplete, markSessionInitialized, createTaskTurn, getTaskTurns, getLatestTaskTurn, setTurnSession, completeTaskTurn, setActiveTaskTurnRole, incrementReviewLoopCount, resetReviewLoopCount, createTaskRequestFromTask, createReviewFindings, setTaskVerification, getReviewFinding, type ReviewFinding, type NewFinding, setTurnReview, setFindingProof, hasOpenBlockingFindings, getReviewFindings, getFindingsInFlight, closeOutstandingOnPass, getDismissedFindings, getPriorFindings, getUserReplies, findingRef, findFindingByRef, verifyClaimedFixes, reraiseReviewFinding, reopenUnreportedFindings, setReviewFindingState, queueTaskResume, setPendingResume, hasAgentAnswered, resetTaskSession, setTaskWake, clearTaskWake, incrementTaskWakeCount, getTasksWithPendingWake, consumePendingRollbackNote, type Task, type TaskParticipant, type TaskTurn } from './tasks.js';
+import { updateTaskStatus, addMessage, addTokenUsage, recordContextTokens, getMessages, getNextQueuedTask, getWorkingTask, getWorkingTaskCount, getMaxConcurrent, getTask, deleteCurrentSessionAssistantMessages, updateMessageCost, buildTaskParticipantContext, buildTaskMentionInstruction, updateTaskParticipantProjectDir, getTaskParticipants, getTaskParticipant, setPendingComplete, markSessionInitialized, createTaskTurn, getTaskTurns, getLatestTaskTurn, setTurnSession, completeTaskTurn, setActiveTaskTurnRole, incrementReviewLoopCount, resetReviewLoopCount, createTaskRequestFromTask, createReviewFindings, setTaskVerification, getReviewFinding, type ReviewFinding, type NewFinding, setTurnReview, setFindingProof, hasOpenBlockingFindings, getReviewFindings, getFindingsInFlight, closeOutstandingOnPass, getDismissedFindings, getPriorFindings, getUserReplies, findingRef, findFindingByRef, verifyClaimedFixes, reraiseReviewFinding, reopenUnreportedFindings, setReviewFindingState, handBackReviewFinding, queueTaskResume, setPendingResume, hasAgentAnswered, resetTaskSession, setTaskWake, clearTaskWake, incrementTaskWakeCount, getTasksWithPendingWake, consumePendingRollbackNote, type Task, type TaskParticipant, type TaskTurn } from './tasks.js';
 import { findUserWorkspaceByName, findUserWorkspaceById, getWorkspacesForUser } from './workspace-cache.js';
 import { getDb } from '../db/index.js';
 import { flushPendingCompletions } from './complete-task.js';
@@ -1450,7 +1450,7 @@ function applyFindingReport(task: Task): void {
         setReviewFindingState(finding.id, 'fixed', entry.note ?? null);
         claimed++;
       } else {
-        setReviewFindingState(finding.id, 'open',
+        handBackReviewFinding(finding.id,
           `Implementer ${entry.status === 'disagree' ? 'disagrees' : 'did not fix this'}${entry.note ? `: ${entry.note}` : ''}`);
         handedBack++;
       }
@@ -1461,6 +1461,12 @@ function applyFindingReport(task: Task): void {
   if (claimed || handedBack || forgotten) {
     console.log(`[auto-review] Task ${task.id} finding report: ${claimed} claimed fixed, ${handedBack} handed back, ${forgotten} unreported`);
   }
+}
+
+/** Run a finished implementer response through the same report handling a turn gets. */
+export function _applyFindingReportForTest(task: Task, response: string): void {
+  stripFindingReport(task.id, response);
+  applyFindingReport(task);
 }
 
 /**
@@ -4340,7 +4346,7 @@ async function reverifyConfirmedProofs(task: Task): Promise<{ stillFailing: Revi
     } else if (f.state === 'fixed') {
       // Only a claimed fix that didn't hold loops. A finding the implementer
       // handed back ('open', with its own reason) is the user's to weigh.
-      setReviewFindingState(f.id, 'open', `The implementer claimed this fixed, but the proof test still fails: ${result.detail.slice(0, 300)}`);
+      handBackReviewFinding(f.id, `The implementer claimed this fixed, but the proof test still fails: ${result.detail.slice(0, 300)}`);
       stillFailing.push(getReviewFinding(f.id) ?? f);
     }
   }

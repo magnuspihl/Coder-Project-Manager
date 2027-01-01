@@ -849,11 +849,22 @@ export function setReviewFindingState(
   note?: string | null,
 ): void {
   const db = getDb();
-  // Returning to 'open' clears the decision so the finding reads as untriaged
-  // again; the note is only meaningful alongside a decision.
+  // Returning to 'open' clears the decision and its note so the finding reads as
+  // untriaged again. A finding the implementer hands back keeps its reason: use
+  // handBackReviewFinding for that.
   const decidedAt = state === 'open' ? null : new Date().toISOString();
   db.prepare('UPDATE review_findings SET state = ?, note = ?, decided_at = ? WHERE id = ?')
     .run(state, state === 'open' ? null : (note?.trim() || null), decidedAt, findingId);
+}
+
+/**
+ * The finding returns to the user undecided, with the reason it was not fixed:
+ * the user reads it to make the call, and the next reviewer is shown it.
+ */
+export function handBackReviewFinding(findingId: string, reason: string): void {
+  const db = getDb();
+  db.prepare("UPDATE review_findings SET state = 'open', note = ?, decided_at = NULL WHERE id = ?")
+    .run(reason.trim(), findingId);
 }
 
 /**
@@ -960,7 +971,7 @@ export function reraiseReviewFinding(findingId: string, revisedBody: string): vo
 export function reopenUnreportedFindings(taskId: string): number {
   const db = getDb();
   const res = db.prepare(
-    "UPDATE review_findings SET state = 'open' WHERE task_id = ? AND state = 'fixing'"
+    "UPDATE review_findings SET state = 'open', decided_at = NULL WHERE task_id = ? AND state = 'fixing'"
   ).run(taskId);
   return res.changes;
 }
