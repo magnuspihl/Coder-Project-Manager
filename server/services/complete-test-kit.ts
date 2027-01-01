@@ -76,6 +76,9 @@ before(async () => {
     app.use('/api', taskRoutes);
     app.post('/mcp', requireAuth, handleMcpRequest);
     await new Promise<void>(r => { server = app.listen(0, '127.0.0.1', () => r()); });
+    // The tests run git synchronously between requests. On a busy machine that outlasts the 5 s after which the
+    // server drops an idle connection, and a request sent at that moment fails with ECONNRESET.
+    server.keepAliveTimeout = 0;
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   } catch (err) {
     loadError = err as Error; // e.g. better-sqlite3's native module isn't built in this checkout

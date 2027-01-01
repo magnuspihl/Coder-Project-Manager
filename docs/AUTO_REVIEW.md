@@ -667,6 +667,7 @@ Optional environment variables:
 | Variable | Default | Description |
 |---|---|---|
 | `CPM_REVIEW_MAX_LOOPS` | `2` | Max automated fix rounds per task before escalating to user |
+| `CPM_REVIEW_RECOVERY_WAIT_SEC` | `900` | How long an unreachable workspace is waited for, after a CPM restart or during a review, before the review ends as not finished (§20) |
 | `CLAUDE_REVIEWER_MAX_TURNS` | `100` | Turn cap for an **opinion-mode** review |
 | `CLAUDE_REVIEWER_PROOF_MAX_TURNS` | `40` | Turn cap for a **proof-mode** review (scoped: read the diff, write ≤5 tests, stop) |
 | `CLAUDE_REVIEWER_MODEL` | *(implementer's model)* | Deployment default reviewer model; the per-task `reviewer_model` overrides it |
@@ -944,9 +945,8 @@ and the implementer may report `disagree`, which goes to the user.
 **Repair round.** The reviewer could not run its own tests, so many will be broken for trivial reasons (a
 wrong import). Unproven findings whose test was broken get **one** bounded resume of the reviewer session
 (`--max-turns 8`, no new findings, only corrected `PROOF_FILE` blocks); the round cannot recurse, and if it
-cannot launch the review proceeds with what it has. Repair state is in memory (`reviewContexts`): a server
-restart mid-review already abandons the reviewer, since `reconnectWorkingTasks` only reconnects
-implementers.
+cannot launch the review proceeds with what it has. Repair state survives a server restart like the rest of
+the review (§20).
 
 ### 17.5 Routing
 
@@ -1273,8 +1273,8 @@ only had `partial` is rebuilt once more). The old constraint,
 `IN ('pass','fail',NULL)`, never rejected anything (NULL in the list makes the test NULL, which a CHECK accepts);
 the new one is `IS NULL OR … IN (…)` and does.
 
-Not covered: a server restart mid-review loses the in-memory context (`reviewContexts`), so that review has no
-coverage record and is reported as before.
+A server restart mid-review does not lose the coverage record: what the reviewer was shown is saved, and what it
+opened is read from its output again (§20).
 
 ### Unverified reviews: a broken environment is not a verdict
 
@@ -1360,6 +1360,52 @@ write → run → classify → clean-up path and the fail-before baseline. `revi
 better-sqlite3's native module and skips itself if it is not built; so does `manual-review.test.ts`, which
 pins that the review trigger returns before the verification/launch finishes and that a failure after the
 response is recorded on the task.
+
+---
+
+## 20. A CPM restart during a review
+
+The reviewer is a detached process, so it outlives the CPM server. A restarted CPM picks the review up again.
+
+**What is saved.** One `review_runs` row per *open* reviewer turn (`server/services/review-state.ts`), removed by
+`completeTaskTurn`. It is written when the turn opens (was it asked for by hand, which files), and again just
+before each reviewer process starts (review, wrap-up or repair round): the process's run id and phase, and the
+whole `ReviewContext` — mode, test profile, the diff shown, tool calls and text of earlier processes, and what was
+verified before a repair round. `reviewContexts` in `claude.ts` is the working copy. The run id is also the first
+line of the output file and stands in the exit file, so another run's leftovers are never read as this one's.
+
+**Recovery** (`reconnectWorkingTasks` → `recoverReview`), by where the review was:
+
+| CPM stopped while | What happens |
+|---|---|
+| the reviewer ran, or had finished unread | `startReviewerPolling` reads the output from the start and carries on to the verdict. Messages and token usage already on record are not added again |
+| the harness ran the proofs | the same; tests this verification had already written are removed first, then it runs again |
+| the review was being prepared (no process yet) | prepared again (counts as starting over) |
+| the verdict was in, the implementer not launched yet | the findings are sent (`tasks.pending_resume` holds the text until the process exists) |
+| the implementer's turn had ended, its review not begun | `continueAfterTurn` does the checks that follow a turn; the turn's output is read only for its marker lines |
+
+The verdict is recorded and routed in one transaction, so there is no state in between.
+
+**Starting over** (`startReviewOver`). Needed when the reviewer is gone without a result or its output is missing.
+The old reviewer is stopped first — every process launched with that session id, and nothing that merely mentions
+it (`review-process.ts`) — and its proof tests are removed. Then the same turn is prepared again in a fresh session,
+and the task says why. After three times, the review ends as `fail` with "The review did not finish: …". That
+also cancels a pending completion, as does every other review that ends without a verdict.
+
+A review started by a CPM from before `review_runs` existed has no saved state and is started over. Whether the user
+had asked for it (so that its findings are handed back even with auto-review off) is then read from the
+`review_started` message in the conversation. A "review remaining files" run is started over as a full review.
+
+**Unreachable workspace.** The task says so and stays `working`; CPM keeps trying for
+`CPM_REVIEW_RECOVERY_WAIT_SEC`, then ends the review as not finished. Interrupt and cancel work throughout.
+
+The poller's own checks are not limited to restarts: any reviewer that has been silent for 30 seconds is checked,
+and one that vanished is started over instead of being waited for forever.
+
+Not covered: an *implementer* turn that finished while CPM was down goes straight to `awaiting_feedback`, without an
+automatic review, as before. An audit that was running is marked `cancelled` (docs/AUDITOR.md).
+
+---
 
 ## See also
 

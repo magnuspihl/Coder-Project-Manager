@@ -605,6 +605,14 @@ export function queueTaskResume(taskId: string, text: string): void {
 }
 
 /**
+ * Keep the text a launch under way is about to give the session, so that a CPM
+ * restart before the process exists does not lose it. Cleared like any pending resume.
+ */
+export function setPendingResume(taskId: string, text: string | null): void {
+  getDb().prepare('UPDATE tasks SET pending_resume = ? WHERE id = ?').run(text, taskId);
+}
+
+/**
  * Has the task's own agent ever answered? Then its session has run, and any
  * further turn must resume it. Advisors' messages don't count: they come from
  * other sessions, and can precede this task's first turn.
@@ -750,6 +758,10 @@ export function getLatestTaskTurn(taskId: string): TaskTurn | undefined {
   return db.prepare('SELECT * FROM task_turns WHERE task_id = ? ORDER BY turn_number DESC LIMIT 1').get(taskId) as TaskTurn | undefined;
 }
 
+export function setTurnSession(turnId: string, claudeSessionId: string): void {
+  getDb().prepare('UPDATE task_turns SET claude_session_id = ? WHERE id = ?').run(claudeSessionId, turnId);
+}
+
 export function completeTaskTurn(turnId: string, outcome?: ReviewTurnOutcome, summary?: string, issues?: string[]): void {
   const db = getDb();
   const now = new Date().toISOString();
@@ -757,6 +769,7 @@ export function completeTaskTurn(turnId: string, outcome?: ReviewTurnOutcome, su
   db.prepare(
     'UPDATE task_turns SET completed_at = ?, review_outcome = ?, review_summary = ?, review_issues = ? WHERE id = ?'
   ).run(now, outcome ?? null, summary ?? null, issues ? JSON.stringify(issues) : null, turnId);
+  if (before?.role === 'reviewer') db.prepare('DELETE FROM review_runs WHERE turn_id = ?').run(turnId);
   // A reviewer turn ends exactly once: re-finalizing an already-closed turn
   // updates its verdict but is not a second "review finished".
   if (before?.role === 'reviewer' && !before.completed_at) emitReviewFinished(turnId);

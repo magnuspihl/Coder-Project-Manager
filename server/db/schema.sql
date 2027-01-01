@@ -98,6 +98,14 @@ CREATE TABLE IF NOT EXISTS task_turns (
 
 CREATE INDEX IF NOT EXISTS idx_task_turns_task ON task_turns(task_id, turn_number);
 
+-- What a restarted CPM needs to carry on with a review that is under way: one row
+-- per open reviewer turn, removed when the turn completes. See review-state.ts.
+CREATE TABLE IF NOT EXISTS review_runs (
+  turn_id TEXT PRIMARY KEY REFERENCES task_turns(id) ON DELETE CASCADE,
+  state TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 -- Review findings: one row per issue in a reviewer's fail verdict, so each can
 -- be triaged individually. task_turns.review_issues remains the verbatim
 -- verdict payload; this is the actionable copy. 'dismissed' rows are replayed

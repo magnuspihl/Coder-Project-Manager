@@ -581,6 +581,7 @@ The app is configured via environment variables:
 | `DATABASE_PATH` | No | Path to SQLite database file (default: `./data/cpm.db`) |
 | `CLAUDE_MAX_TURNS` | No | Max agentic turns per Claude execution (default: 200) |
 | `CLAUDE_ALLOWED_TOOLS` | No | Comma-separated list of tools Claude can use (default: `Read,Edit,Write,Bash,Glob,Grep`) |
+| `CPM_REVIEW_RECOVERY_WAIT_SEC` | No | How long an unreachable workspace is waited for before a review under way ends as not finished (default: 900). See AUTO_REVIEW.md §20. |
 | `CPM_WAKE_POLL_INTERVAL_MS` | No | How often to check for due `[WAKE]` wake-ups and probe sentinel files (default: 30000) |
 | `CPM_MAX_AUTO_WAKES` | No | Consecutive agent-scheduled wake-ups allowed without a user reply (default: 12) |
 | `CPM_MEMORY_MCP_URL_TEMPLATE` | No | URL with `{username}` / `{workspace}` placeholders; auto-derives each user's memory endpoint. See below. |
