@@ -173,7 +173,8 @@ Rules that fall out of this:
   re-acquire a slot before it resumes.
 - `position` uses gaps (10, 20, 30…) so `queued` tasks can be reordered without
   rewriting every row.
-- On CPM restart, **all** `working` tasks are reconnected (not just one).
+- On CPM restart, **all** `working` tasks are reconnected (not just one), including
+  a review that was under way (see `AUTO_REVIEW.md` §20).
 
 ---
 

@@ -148,6 +148,7 @@ to:
 > "While (working_count < max_concurrent) and (queued tasks exist), start the next queued task"
 
 On server startup, `reconnectWorkingTasks` reconnects all tasks in `working` state (not just one).
+A task whose reviewer was running gets that review picked up again (docs/AUTO_REVIEW.md §20).
 
 ### Task ordering
 

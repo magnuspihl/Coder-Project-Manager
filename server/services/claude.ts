@@ -1,7 +1,7 @@
 import { spawn, execFile, ChildProcess } from 'child_process';
 import { createReadStream, createWriteStream, promises as fsPromises } from 'fs';
 import { randomUUID } from 'crypto';
-import { updateTaskStatus, addMessage, addTokenUsage, recordContextTokens, getMessages, getNextQueuedTask, getWorkingTask, getWorkingTaskCount, getMaxConcurrent, getTask, deleteCurrentSessionAssistantMessages, updateMessageCost, buildTaskParticipantContext, buildTaskMentionInstruction, updateTaskParticipantProjectDir, getTaskParticipants, getTaskParticipant, setPendingComplete, markSessionInitialized, createTaskTurn, getTaskTurns, getLatestTaskTurn, completeTaskTurn, setActiveTaskTurnRole, incrementReviewLoopCount, resetReviewLoopCount, createTaskRequestFromTask, createReviewFindings, setTaskVerification, getReviewFinding, type ReviewFinding, type NewFinding, setTurnReview, setFindingProof, hasOpenBlockingFindings, getReviewFindings, getFindingsInFlight, closeOutstandingOnPass, getDismissedFindings, getPriorFindings, getUserReplies, findingRef, findFindingByRef, verifyClaimedFixes, reraiseReviewFinding, reopenUnreportedFindings, setReviewFindingState, queueTaskResume, hasAgentAnswered, resetTaskSession, setTaskWake, clearTaskWake, incrementTaskWakeCount, getTasksWithPendingWake, consumePendingRollbackNote, type Task, type TaskParticipant } from './tasks.js';
+import { updateTaskStatus, addMessage, addTokenUsage, recordContextTokens, getMessages, getNextQueuedTask, getWorkingTask, getWorkingTaskCount, getMaxConcurrent, getTask, deleteCurrentSessionAssistantMessages, updateMessageCost, buildTaskParticipantContext, buildTaskMentionInstruction, updateTaskParticipantProjectDir, getTaskParticipants, getTaskParticipant, setPendingComplete, markSessionInitialized, createTaskTurn, getTaskTurns, getLatestTaskTurn, setTurnSession, completeTaskTurn, setActiveTaskTurnRole, incrementReviewLoopCount, resetReviewLoopCount, createTaskRequestFromTask, createReviewFindings, setTaskVerification, getReviewFinding, type ReviewFinding, type NewFinding, setTurnReview, setFindingProof, hasOpenBlockingFindings, getReviewFindings, getFindingsInFlight, closeOutstandingOnPass, getDismissedFindings, getPriorFindings, getUserReplies, findingRef, findFindingByRef, verifyClaimedFixes, reraiseReviewFinding, reopenUnreportedFindings, setReviewFindingState, queueTaskResume, setPendingResume, hasAgentAnswered, resetTaskSession, setTaskWake, clearTaskWake, incrementTaskWakeCount, getTasksWithPendingWake, consumePendingRollbackNote, type Task, type TaskParticipant, type TaskTurn } from './tasks.js';
 import { findUserWorkspaceByName, findUserWorkspaceById, getWorkspacesForUser } from './workspace-cache.js';
 import { getDb } from '../db/index.js';
 import { flushPendingCompletions } from './complete-task.js';
@@ -27,9 +27,12 @@ import {
   assignRepairFiles, formatFindingForImplementer, OPINION_REASON_UNKNOWN, opinionIssues, repairable, rerunProof, routeReview, tally, toStored, verifyProofs,
   PROOF_INSTRUCTIONS, type ReviewMode, type StoredReview, type VerifiedIssue,
 } from './review-proof.js';
+import { getReviewState, saveReviewState, updateReviewState, type ReviewContext, type ReviewerPhase, type ReviewerRun } from './review-state.js';
+import { parseReviewerProbe, probeReviewerScript, reviewerIsGone, stopReviewerScript } from './review-process.js';
 import { formatHandoffMarkdown, formatHandoffIssueTexts, formatEscalationMarkdown, formatUnverifiedMarkdown } from './message-kinds.js';
 import { buildDependencySettleCommand, buildTestEnvCommand, environmentProblem, parseDependencySettleOutput, parseTestEnvOutput, preReviewGate, runnerRequirements, suiteUnrunnable, testInstallLogPath, type DependencySettle, type TestEnvCheck } from './test-env.js';
 import { getReviewDiff, getReviewDiffInfo, hasBranchChanges, makeProofIO, makeVerificationIO, type Exec } from './review-io.js';
+import type { ProofIO } from './review-proof.js';
 import { auditEnabled, auditDue, countImplementerTurns, createAudit, finishAudit, getLatestAudit, getPreviousReport, getRunningAudit, setAuditPhase, setAuditSnapshot, skipAudit } from './audits.js';
 import { resolvedSince } from './audit-ownership.js';
 import { allCitations, assembleReport, auditGate, cleanImplementerSummary, parseDiscrepancies, parseModelAudit, type AuditReport } from './audit-report.js';
@@ -1236,9 +1239,9 @@ const noReviewDeclared = new Set<string>();
 // reviewer launches (launchReviewerOnTask), which clears it.
 const interruptedReviews = new Set<string>();
 
-/** The user interrupted this review — or has started another turn since, which clears the flag above. */
+/** The user interrupted or cancelled this review — or has started another turn since, which clears the flag above. */
 function reviewSuperseded(taskId: string, turnId: string): boolean {
-  return interruptedReviews.has(taskId) || getLatestTaskTurn(taskId)?.id !== turnId;
+  return interruptedReviews.has(taskId) || !isCurrentRun(taskId, turnId);
 }
 
 // Task ids whose current reviewer turn was started by the user's "Review"
@@ -1605,14 +1608,14 @@ export function failReviewerLaunch(task: Task, err: unknown): void {
   const msg = (err as Error)?.message || String(err);
   console.error(`[auto-review] Reviewer launch failed for task ${task.id}:`, msg.slice(0, 200));
   // The user took over meanwhile (interruptReviewer already settled the task).
-  if (interruptedReviews.has(task.id)) return;
+  if (interruptedReviews.has(task.id) || getTask(task.id)?.status !== 'working') return;
   const open = getLatestTaskTurn(task.id);
   if (open && open.role === 'reviewer' && !open.completed_at) {
     completeTaskTurn(open.id, 'fail', `Reviewer launch failed: ${msg}`);
     reviewContexts.delete(open.id);
   }
   addMessage(task.id, 'system', `The review could not be started: ${msg}\n\nReply to continue, or run the review again.`);
-  settleWithUnresolvedFindings(task);
+  settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
 }
 
 // The machine-readable verdict contract, restated in plain text. This is
@@ -2967,6 +2970,9 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
       role: 'implementer',
       claudeSessionId: task.claude_session_id ?? null,
     });
+    // Text that is not in the conversation exists nowhere else: a restart before
+    // the process is running re-queues the task with it (see queuedResume).
+    if (isResume && feedback && !messageId) setPendingResume(task.id, feedback);
     remoteCmd += `echo ${shellEscape(runHeader(implementerTurn.id))} > ${shellEscape(outputFile)}; `;
     remoteCmd += `${claudeCmd} >> ${shellEscape(outputFile)} 2>&1; `;
     remoteCmd += `echo "$? ${implementerTurn.id}" > ${shellEscape(exitFile)}`;
@@ -3035,7 +3041,7 @@ async function launchTask(task: Task, isResume = false, feedback?: string, messa
     });
 
     // Store PID in DB so we can find orphaned processes after restart
-    getDb().prepare('UPDATE tasks SET ssh_pid = ? WHERE id = ?').run(sshProcess.pid ?? null, task.id);
+    getDb().prepare('UPDATE tasks SET ssh_pid = ?, pending_resume = NULL WHERE id = ?').run(sshProcess.pid ?? null, task.id);
 
     // Once the launch has spawned, the session_id will be (or already is)
     // committed on disk by Claude, so subsequent turns can safely --resume.
@@ -3142,6 +3148,7 @@ export function cancelTask(taskId: string): void {
   const task = db.prepare("SELECT id, workspace_name, ssh_pid, claude_session_id, user_id FROM tasks WHERE id = ?")
     .get(taskId) as { id: string; workspace_name: string; ssh_pid: number | null; claude_session_id: string | null; user_id: string } | undefined;
   if (task) {
+    abandonReview(task.id, task.workspace_name, task.user_id);
     killTaskProcess(task.id, task.ssh_pid, task.workspace_name, task.claude_session_id, task.user_id);
   }
 }
@@ -3187,31 +3194,7 @@ export function interruptTask(taskId: string): void {
  * land the task in a failed state — the user is explicitly taking over.
  */
 function interruptReviewer(taskId: string, workspaceName: string, userId?: string | null): void {
-  // Guard first so any reviewer poll already mid-flight bails in finalizeReviewer
-  // rather than routing a verdict after we set awaiting_feedback below.
-  interruptedReviews.add(taskId);
-
-  const pollKey = `review:${taskId}`;
-  stopPolling(pollKey);
-  taskActivity.delete(pollKey);
-  taskActivity.delete(taskId);
-
-  // Kill the detached remote reviewer process. It's scoped by the reviewer's
-  // own session id (recorded on the open turn), not the task's implementer
-  // session, so pkill on that pattern is the only thing that stops it.
-  const openTurn = getLatestTaskTurn(taskId);
-  const reviewerSessionId = openTurn && openTurn.role === 'reviewer' && !openTurn.completed_at
-    ? openTurn.claude_session_id
-    : null;
-  if (reviewerSessionId) {
-    const pattern = reviewerSessionId.replace(/[^a-zA-Z0-9-]/g, '');
-    if (pattern.length >= 8) {
-      sshExec(workspaceName, `pkill -f ${pattern} || true`, 10000, userId)
-        .catch(err => console.error(`[kill] Remote reviewer pkill failed for task ${taskId}:`, (err as Error).message?.slice(0, 120)));
-    }
-    completeTaskTurn(openTurn!.id);
-    reviewContexts.delete(openTurn!.id);
-  }
+  abandonReview(taskId, workspaceName, userId);
 
   addMessage(taskId, 'system',
     'Reviewer was interrupted by user. The automated review did not finish — reply to continue, or mark the task complete.'
@@ -3224,6 +3207,42 @@ function interruptReviewer(taskId: string, workspaceName: string, userId?: strin
   // launchReviewerOnTask). Deleting it here would race a reviewer poll already
   // mid-flight: interruptReviewer runs to completion in one synchronous tick, so
   // the poll would resume from its await and find the flag gone.
+}
+
+/** Stop the review that is under way, if any, and close its turn without a verdict. Leaves the task's status to the caller. */
+function abandonReview(taskId: string, workspaceName: string, userId?: string | null): void {
+  const turn = openReviewerTurn(taskId);
+  const reviewing = turn || getTask(taskId)?.active_turn_role === 'reviewer';
+  if (!reviewing) return;
+  // Guard first so any reviewer poll already mid-flight bails in finalizeReviewer
+  // rather than routing a verdict over whatever the caller does next.
+  interruptedReviews.add(taskId);
+  const pollKey = `review:${taskId}`;
+  stopPolling(pollKey);
+  taskActivity.delete(pollKey);
+  taskActivity.delete(taskId);
+  if (!turn) return;
+  if (turn.claude_session_id) {
+    // The next review may resume this session, so its launch waits for the kill.
+    const kill = stopReviewer({ workspace_name: workspaceName, user_id: userId ?? null }, turn.claude_session_id)
+      .catch(err => console.error(`[kill] Could not stop the reviewer of task ${taskId}:`, (err as Error).message?.slice(0, 120)))
+      .finally(() => { if (pendingKills.get(pollKey) === kill) pendingKills.delete(pollKey); });
+    pendingKills.set(pollKey, kill);
+  }
+  completeTaskTurn(turn.id);
+  reviewContexts.delete(turn.id);
+}
+
+/**
+ * Stop every process of a reviewer session, and throw unless they are really gone.
+ * Over ssh that includes the client on this machine, which may not have connected
+ * yet and would otherwise still start the reviewer.
+ */
+async function stopReviewer(task: { workspace_name: string; user_id: string | null }, sessionId: string): Promise<void> {
+  const script = stopReviewerScript(sessionId);
+  const here = isLocalWorkspace(task.workspace_name) ? null : await localExec(script, 20000);
+  const there = await sshExec(task.workspace_name, script, 20000, task.user_id);
+  if ((here !== null && !reviewerIsGone(here)) || !reviewerIsGone(there)) throw new Error('the previous reviewer process could not be stopped');
 }
 
 /** Kill the SSH process for a task and clean up tracking state. */
@@ -3274,9 +3293,11 @@ function stopPolling(taskId: string): void {
 }
 
 /**
- * On server restart, check for orphaned SSH processes still running.
- * If the process is alive, reconnect via file polling.
- * If dead, check exit code file, otherwise mark as failed.
+ * On server restart, pick up every task that was working. What was going on
+ * decides how: a review has its own recovery (recoverReview), and so has the work
+ * CPM does between two turns (continueAfterTurn). For an implementer turn, check for
+ * orphaned SSH processes still running. If the process is alive, reconnect via file
+ * polling. If dead, check exit code file, otherwise mark as failed.
  */
 export async function reconnectWorkingTasks(): Promise<void> {
   const db = getDb();
@@ -3286,6 +3307,17 @@ export async function reconnectWorkingTasks(): Promise<void> {
     console.log(`[recovery] Found ${workingTasks.length} working task(s), checking for surviving processes...`);
 
     for (const task of workingTasks) {
+      // Neither is awaited: both may have to wait for an unreachable workspace.
+      if (task.active_turn_role === 'reviewer') {
+        recoverReview(task).catch(err => failReviewerLaunch(task, err));
+        continue;
+      }
+      const latestTurn = getLatestTaskTurn(task.id);
+      if (task.active_turn_role === 'implementer' && latestTurn?.completed_at) {
+        continueAfterTurn(task, latestTurn).catch(err => failAfterTurn(task, latestTurn.id, err));
+        continue;
+      }
+
       const sshPid = task.ssh_pid;
 
       // Check if the SSH process is still alive
@@ -3393,6 +3425,175 @@ export async function reconnectWorkingTasks(): Promise<void> {
     await processQueue(row.workspace_id).catch(err => {
       console.log(`[recovery] Failed to process queue:`, (err as Error).message?.slice(0, 100));
     });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Recovering a review (or the steps around it) after a CPM restart
+// ---------------------------------------------------------------------------
+
+/** How long an unreachable workspace is waited for before a review is given up. Generous: a workspace may be restarting too. */
+const RECOVERY_WAIT_MS = parseInt(process.env.CPM_REVIEW_RECOVERY_WAIT_SEC || '900', 10) * 1000;
+const RECOVERY_RETRY_MS = parseInt(process.env.CPM_REVIEW_RECOVERY_RETRY_MS || '10000', 10);
+/** How often one review may be started over before it is given up. */
+const MAX_REVIEW_STARTS_OVER = 3;
+const UNREACHABLE_NOTE = `CPM restarted, but the workspace cannot be reached right now. CPM keeps trying for ${Math.max(1, Math.round(RECOVERY_WAIT_MS / 60_000))} minute(s).`;
+
+const openReviewerTurn = (taskId: string): TaskTurn | null => {
+  const latest = getLatestTaskTurn(taskId);
+  return latest && latest.role === 'reviewer' && !latest.completed_at ? latest : null;
+};
+
+/**
+ * Do something in a workspace that may be unreachable for now. Keeps trying, and
+ * throws the last error when the time is up. False when `current` says that nobody
+ * is waiting for it any more.
+ */
+async function whenReachable(task: Task, current: () => boolean, fn: () => Promise<unknown>): Promise<boolean> {
+  const deadline = Date.now() + RECOVERY_WAIT_MS;
+  for (let first = true; ; first = false) {
+    try {
+      await fn();
+      return current();
+    } catch (err) {
+      if (!current()) return false;
+      if (Date.now() > deadline) throw err;
+      if (first) addMessage(task.id, 'system', UNREACHABLE_NOTE);
+      await new Promise(r => setTimeout(r, RECOVERY_RETRY_MS));
+      if (!current()) return false;
+    }
+  }
+}
+
+/**
+ * Did the user ask for the review that is under way (or about to be)? Such a request
+ * is noted in the conversation after the turn before the review has ended. Not read
+ * off `auto_review`: that can have been switched off during an automatic review.
+ */
+function reviewWasRequested(taskId: string, reviewTurn?: TaskTurn): boolean {
+  const before = getTaskTurns(taskId).filter(t => t.id !== reviewTurn?.id).at(-1);
+  return getMessages(taskId).some(m => m.kind === 'review_started' && m.created_at >= (before?.completed_at ?? ''));
+}
+
+/**
+ * Carry on with the review that was under way when CPM stopped. The reviewer is a
+ * detached process, so it is normally still running or has finished meanwhile: its
+ * output is read from the start again, by the same poller that reads any review
+ * (which also notices when there is nothing left to read, and starts over).
+ */
+async function recoverReview(task: Task): Promise<void> {
+  const turn = openReviewerTurn(task.id);
+  if (!turn) {
+    // Asked for, but CPM stopped before the turn was opened.
+    const current = () => getTask(task.id)?.status === 'working';
+    if (!await whenReachable(task, current, () => sshExec(task.workspace_name, 'true', 15000, task.user_id))) return;
+    addMessage(task.id, 'system', 'CPM restarted before this review had started. Starting it now.');
+    await launchReviewerOnTask(task, { manual: reviewWasRequested(task.id) });
+    return;
+  }
+  const state = getReviewState(turn.id);
+  // An older CPM saved nothing; the conversation still tells whose review it is.
+  if (state ? state.manual : reviewWasRequested(task.id, turn)) manualReviews.add(task.id);
+  if (!state?.run || !state.ctx || !turn.claude_session_id) {
+    await startReviewOver(task, turn.id, state
+      ? 'CPM restarted before the reviewer had started'
+      : 'CPM restarted while this review was running, and the version that started it had not saved enough to pick it up again');
+    return;
+  }
+  console.log(`[recovery] Task "${task.title}": picking up its review again (${state.run.phase})`);
+  addMessage(task.id, 'system', 'CPM restarted while this review was running. Picking the review up again where it was.');
+  reviewContexts.set(turn.id, state.ctx);
+  startReviewerPolling(task, turn.id, turn.claude_session_id, state.run, true);
+}
+
+/**
+ * Do a review again from the beginning, in the same turn but a fresh session, because
+ * it cannot be picked up. Only once the old reviewer is certainly gone, and only a
+ * few times: after that the review ends as not finished.
+ */
+async function startReviewOver(task: Task, turnId: string, why: string): Promise<void> {
+  const state = getReviewState(turnId) ?? { manual: manualReviews.has(task.id), startedOver: 0, proofFiles: [] };
+  const oldSession = getLatestTaskTurn(task.id)?.claude_session_id;
+  try {
+    const io = workspaceExec(task);
+    const ready = await whenReachable(task, () => !reviewSuperseded(task.id, turnId), async () => {
+      if (oldSession) await stopReviewer(task, oldSession);
+      // The lost review's own tests: they would read as part of the change.
+      for (const f of state.proofFiles) await io(`rm -f ${shellEscape(`${task.worktree_path}/${f.path}`)}`);
+    });
+    if (!ready) return;
+  } catch (err) {
+    giveUpReview(task, turnId, `${why}, and it could not be started over: ${(err as Error).message?.slice(0, 200)}`);
+    return;
+  }
+  if (state.startedOver >= MAX_REVIEW_STARTS_OVER) {
+    giveUpReview(task, turnId, `${why}, and it had already been started over ${state.startedOver} times`);
+    return;
+  }
+  const sessionId = randomUUID();
+  setTurnSession(turnId, sessionId);
+  reviewContexts.delete(turnId);
+  saveReviewState(turnId, { manual: state.manual, remainingFiles: state.remainingFiles, startedOver: state.startedOver + 1, proofFiles: [] });
+  console.warn(`[auto-review] Task ${task.id}: starting its review over (${state.startedOver + 1}/${MAX_REVIEW_STARTS_OVER}): ${why}`);
+  addMessage(task.id, 'system', `${why}, so this review is started over (attempt ${state.startedOver + 2} of ${MAX_REVIEW_STARTS_OVER + 1}).`);
+  await prepareReviewer(task, turnId, sessionId, false, { manual: state.manual, remainingFiles: state.remainingFiles })
+    .catch(err => failReviewerLaunch(task, err));
+}
+
+/** End a review that has no verdict and will not get one, in plain sight. */
+function giveUpReview(task: Task, turnId: string, reason: string): void {
+  if (reviewSuperseded(task.id, turnId)) return;
+  console.error(`[auto-review] Task ${task.id}: review did not finish: ${reason}`);
+  reviewContexts.delete(turnId);
+  completeTaskTurn(turnId, 'fail', `The review did not finish: ${reason}`);
+  addMessage(task.id, 'system', `The review did not finish: ${reason}.\n\nThere is no verdict, so this does not count as reviewed. Run the review again, or reply to continue.`);
+  settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
+}
+
+/**
+ * CPM stopped between two turns: the last turn is complete and on record, but what
+ * follows it — the checks that lead to a review, or sending findings back to the
+ * implementer — was cut short. Do that, without reading the turn's output again.
+ */
+async function continueAfterTurn(task: Task, turn: TaskTurn): Promise<void> {
+  const current = () => isCurrentRun(task.id, turn.id);
+  const handBack = task.pending_resume;
+  try {
+    if (!await whenReachable(task, current, () => handBack
+      ? sshExec(task.workspace_name, 'true', 15000, task.user_id)
+      : recallImplementerMarkers(task, turn.id))) return;
+  } catch (err) {
+    console.log(`[recovery] Cannot reach workspace for task "${task.title}":`, (err as Error).message?.slice(0, 80));
+    reopenUnreportedFindings(task.id);
+    addMessage(task.id, 'system', 'Error: Cannot reach workspace after server restart');
+    setActiveTaskTurnRole(task.id, null);
+    updateTaskStatus(task.id, 'failed', 'Cannot reach workspace after server restart');
+    return;
+  }
+  if (handBack) {
+    addMessage(task.id, 'system', 'CPM restarted before the findings had reached the implementer. Sending them now.');
+    await launchTask(task, true, handBack);
+  } else if (turn.role === 'implementer') {
+    addMessage(task.id, 'system', 'CPM restarted after this turn had ended. Continuing with the checks that follow it.');
+    await onImplementerTurnComplete(task, turn.id);
+  } else {
+    reopenUnreportedFindings(task.id);
+    addMessage(task.id, 'system', 'CPM restarted just after this review ended, and nothing was sent to the implementer. Its result is above — reply to continue.');
+    settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
+  }
+}
+
+/** Read again what the implementer's last turn told CPM (marker lines): it is kept in memory only, and stripped from the messages. */
+async function recallImplementerMarkers(task: Task, turnId: string): Promise<void> {
+  const output = await readWholeOutput(task);
+  if (!output.startsWith(runHeader(turnId))) return;
+  for (const line of output.split('\n')) {
+    try {
+      const event = JSON.parse(line);
+      const text = event.type === 'assistant' && event.message?.content ? extractAssistantTurnText(event.message.content)
+        : event.type === 'result' && !isHousekeepingResult(event) ? extractResultText(event) : '';
+      if (text) stripFindingReport(task.id, stripImplementerMarkers(task.id, text));
+    } catch { /* not an event */ }
   }
 }
 
@@ -4327,18 +4528,31 @@ async function launchReviewerOnTask(task: Task, opts: ReviewLaunchOpts = {}): Pr
   // workspace, cleared ~/.claude), and they are the fallback that makes a cold
   // pass behave like a warm one. Cross-TASK contamination is not a risk here —
   // reviewer sessions are per-task by construction.
+  //
+  // The turn is opened, and its state saved, before anything is waited for: from
+  // here on a restarted CPM knows that this review is due.
   const priorSessionId = latestReviewerSessionId(task.id);
-  const canResumeReviewer = !!priorSessionId
-    && await remoteClaudeSessionExists(task.workspace_name, priorSessionId, task.user_id);
-  const reviewerSessionId = canResumeReviewer ? priorSessionId! : randomUUID();
+  const freshSessionId = randomUUID();
   const turn = createTaskTurn({
     taskId: task.id,
     role: 'reviewer',
-    claudeSessionId: reviewerSessionId,
+    claudeSessionId: priorSessionId ?? freshSessionId,
     filesChanged: 1,
   });
-
+  saveReviewState(turn.id, { manual: opts.manual, remainingFiles: opts.remainingFiles, startedOver: 0, proofFiles: [] });
   setActiveTaskTurnRole(task.id, 'reviewer');
+
+  const canResumeReviewer = !!priorSessionId
+    && await remoteClaudeSessionExists(task.workspace_name, priorSessionId, task.user_id);
+  if (priorSessionId && !canResumeReviewer) setTurnSession(turn.id, freshSessionId);
+  await prepareReviewer(task, turn.id, canResumeReviewer ? priorSessionId! : freshSessionId, canResumeReviewer, opts);
+}
+
+/** Everything between opening a reviewer turn and its reviewer process: find the tests, run them, build the prompt. */
+async function prepareReviewer(
+  task: Task, turnId: string, reviewerSessionId: string, canResumeReviewer: boolean, opts: ReviewLaunchOpts,
+): Promise<void> {
+  const turn = getTaskTurns(task.id).find(t => t.id === turnId)!;
   appendStreamLog(task.id, 'reviewer_start', `Reviewer turn ${turn.turn_number} starting`);
 
   // Evidence-based review needs a way to run tests. With none, degrade to the
@@ -4424,34 +4638,7 @@ async function launchReviewerOnTask(task: Task, opts: ReviewLaunchOpts = {}): Pr
   });
 }
 
-/** What a reviewer turn is doing: the review itself, the one-shot "emit your verdict" recovery, or the proof-repair round. */
-type ReviewerPhase = 'review' | 'wrap_up' | 'repair';
-
-/**
- * Per-turn review state that outlives a single reviewer process: the mode it
- * runs in, and — while a repair round is out — what was verified so far. In
- * memory, like the interrupt guards: a server restart mid-review already
- * abandons the reviewer (reconnectWorkingTasks only reconnects implementers).
- */
-interface ReviewContext {
-  mode: ReviewMode;
-  profile: TestProfile | null;
-  /** Output of the run(s) before a wrap-up resume, which holds the PROOF_FILE blocks. */
-  priorText?: string;
-  pending?: { decision: ReviewDecision; verified: VerifiedIssue[] };
-  /** What the reviewer was shown, and what the harness left out (see review-coverage.ts). */
-  diff?: ReviewDiff;
-  /** The reviewer's turn cap for this review (raised for omitted files). */
-  turnCap?: number;
-  /** Tool calls from every process of this review — the evidence coverage is checked against. */
-  toolCalls?: ToolCall[];
-  /** The turn cap cut the reviewer off at some point in this review. */
-  cutOff?: boolean;
-  /** A "review remaining files" run: it covers only part of the change. */
-  scoped?: boolean;
-  /** Opinion mode only: why no tests back this review (no runner detected, …). */
-  notTestVerified?: string;
-}
+/** The working copy of each open review's context. What a restarted CPM needs of it is saved by executeReviewer (review-state.ts). */
 const reviewContexts = new Map<string, ReviewContext>();
 /** The in-memory review state, exposed so tests can stand in for a finished reviewer run. */
 export const _reviewContextsForTest = reviewContexts;
@@ -4549,9 +4736,12 @@ async function executeReviewer(
   if (workDir) {
     remoteCmd += `cd ${shellEscape(workDir)} && `;
   }
+  // Labelled with this run's id, like the implementer's (see runHeader).
+  const run: ReviewerRun = { id: randomUUID(), phase: opts.phase, startedAt: '', resultsCounted: 0 };
   remoteCmd += `rm -f ${shellEscape(outputFile)} ${shellEscape(exitFile)} && `;
-  remoteCmd += `${claudeCmd} > ${shellEscape(outputFile)} 2>&1; `;
-  remoteCmd += `echo $? > ${shellEscape(exitFile)}`;
+  remoteCmd += `echo ${shellEscape(runHeader(run.id))} > ${shellEscape(outputFile)} && `;
+  remoteCmd += `${claudeCmd} >> ${shellEscape(outputFile)} 2>&1; `;
+  remoteCmd += `echo "$? ${run.id}" > ${shellEscape(exitFile)}`;
 
   console.log(`[auto-review] ${opts.resume ? 'Resuming' : 'Launching'} reviewer for task ${task.id}`);
 
@@ -4575,26 +4765,28 @@ async function executeReviewer(
       remoteCmd = accountAuth.prefix + remoteCmd;
     }
 
-    // Archive the previous reviewer run's output/exit files in a SEPARATE,
-    // AWAITED step before spawning — mirroring the implementer (launchTask).
-    // The remote command's own `rm -f` is in-band and only runs once the
-    // detached `coder ssh` has connected (seconds later), but polling starts
-    // synchronously below. Without this pre-clean, the first poll could `cat` a
-    // STALE `-review.exit` left by a prior reviewer pass (or the prior loop
-    // iteration), see a non-RUNNING exit code, and finalize immediately against
-    // the previous turn's leftover output — routing on a stale verdict or, once
-    // the in-band `rm` lands, on empty text (a spurious "no verdict"). Awaiting
-    // the cleanup before polling closes the race. Archive to `.prev` rather than
-    // delete so the prior pass stays available for forensics.
-    try {
-      await sshExec(task.workspace_name,
-        `mv -f ${shellEscape(outputFile)} ${shellEscape(outputFile + '.prev')} 2>/dev/null; ` +
-        `mv -f ${shellEscape(exitFile)} ${shellEscape(exitFile + '.prev')} 2>/dev/null; true`,
-        15000, task.user_id,
-      );
-    } catch {
-      // Non-fatal — the remote command's in-band `rm -f` is a second layer.
+    // In a separate, awaited step before spawning: make sure no reviewer of this
+    // session is left (two would write to the same session and files), and archive
+    // the previous run's files. Archived rather than deleted so the prior pass stays
+    // available for forensics; should that fail, the run's label still keeps its
+    // leftovers from being read as this run's.
+    await pendingKills.get(`review:${task.id}`);
+    const clear = () => sshExec(task.workspace_name,
+      `${stopReviewerScript(reviewerSessionId)}; ` +
+      `mv -f ${shellEscape(outputFile)} ${shellEscape(outputFile + '.prev')} 2>/dev/null; ` +
+      `mv -f ${shellEscape(exitFile)} ${shellEscape(exitFile + '.prev')} 2>/dev/null; true`,
+      20000, task.user_id);
+    if (!reviewerIsGone(await clear().catch(clear))) throw new Error('the previous reviewer process could not be stopped');
+    const coderEnv = isLocalWorkspace(task.workspace_name) ? null : await buildCoderEnv(task.user_id);
+
+    // Interrupted or cancelled while preparing: there was no process to stop yet.
+    if (reviewSuperseded(task.id, turnId)) {
+      accountAuth.cleanup?.();
+      return;
     }
+    // Saved before the process exists, so there is never one a restarted CPM does not know of.
+    run.startedAt = new Date().toISOString();
+    updateReviewState(turnId, state => { state.run = run; state.ctx = reviewContexts.get(turnId); });
 
     const sshProcess = isLocalWorkspace(task.workspace_name)
       ? spawn('bash', ['-c', remoteCmd], {
@@ -4605,7 +4797,7 @@ async function executeReviewer(
           detached: true,
         })
       : spawn('coder', coderSshArgs(task.workspace_name, remoteCmd), {
-          env: await buildCoderEnv(task.user_id),
+          env: coderEnv!,
           stdio: 'ignore',
           detached: true,
         });
@@ -4616,25 +4808,50 @@ async function executeReviewer(
     sshProcess.on('error', (err) => {
       console.error('[auto-review] Spawn error:', (err as Error).message);
       accountAuth.cleanup?.(); // launch command never ran; its in-band `rm` won't either
+      if (reviewSuperseded(task.id, turnId)) return;
       stopPolling(`review:${task.id}`);
       if (opts.onLaunchFailure) { opts.onLaunchFailure(); return; }
       completeTaskTurn(turnId, 'fail', `Reviewer launch failed: ${(err as Error).message}`);
-      settleWithUnresolvedFindings(task);
+      addMessage(task.id, 'system', `The review could not be started: ${(err as Error).message}`);
+      settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
     });
 
     sshProcess.unref();
-    startReviewerPolling(task, turnId, reviewerSessionId, opts.phase);
+    startReviewerPolling(task, turnId, reviewerSessionId, run);
   } catch (err) {
     const errorMsg = (err as Error).message || 'Failed to launch reviewer';
     console.error('[auto-review] Launch failed:', errorMsg);
     accountAuth.cleanup?.();
+    if (reviewSuperseded(task.id, turnId)) return;
     if (opts.onLaunchFailure) { opts.onLaunchFailure(); return; }
     completeTaskTurn(turnId, 'fail', `Reviewer launch failed: ${errorMsg}`);
-    settleWithUnresolvedFindings(task);
+    addMessage(task.id, 'system', `The review could not be started: ${errorMsg}`);
+    settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
   }
 }
 
-function startReviewerPolling(task: Task, turnId: string, reviewerSessionId: string, phase: ReviewerPhase = 'review'): void {
+const REVIEW_POLL_INTERVAL_MS = parseInt(process.env.CPM_REVIEW_POLL_INTERVAL_MS || '3000', 10);
+/** How long a silent reviewer is taken to be working before CPM checks that it is still there. */
+const REVIEW_LIVENESS_MS = parseInt(process.env.CPM_REVIEW_LIVENESS_MS || '30000', 10);
+/** How long the ssh client of a just-started reviewer may take to connect. */
+const REVIEW_CONNECT_MS = 120_000;
+
+/** Is this reviewer process still running, or has it ended and left its exit code? False: it vanished without one. */
+async function reviewerStillThere(task: Task, sessionId: string, run: ReviewerRun): Promise<boolean> {
+  const script = probeReviewerScript(sessionId, remoteReviewerExitCodePath(task.id));
+  const { alive, exit } = parseReviewerProbe(await sshExec(task.workspace_name, script, 20000, task.user_id));
+  if (alive || ownExit(exit, run.id, 'RUNNING') !== 'RUNNING') return true;
+  if (isLocalWorkspace(task.workspace_name) || Date.now() - Date.parse(run.startedAt) > REVIEW_CONNECT_MS) return false;
+  return parseReviewerProbe(await localExec(script)).alive;
+}
+
+/**
+ * Read a reviewer process's output until it ends, then act on its verdict.
+ * `attached`: the process was started by a CPM that has since restarted. Its output
+ * is read from the start, which is what rebuilds the text and the tool calls;
+ * messages and token usage that are on record already are not added again.
+ */
+function startReviewerPolling(task: Task, turnId: string, reviewerSessionId: string, run: ReviewerRun, attached = false): void {
   const pollKey = `review:${task.id}`;
   stopPolling(pollKey);
 
@@ -4651,13 +4868,81 @@ function startReviewerPolling(task: Task, turnId: string, reviewerSessionId: str
   // The reviewer's tool calls, for checking its coverage claim against what it opened.
   const toolCalls: ToolCall[] = [];
 
+  // What an earlier CPM has recorded of this very run.
+  const messagesOnRecord = attached
+    ? getMessages(task.id).filter(m => m.turn_id === turnId && m.role === 'assistant' && m.created_at >= run.startedAt).length
+    : 0;
+  let messagesSeen = 0;
+  let resultsSeen = 0;
+
+  let nextLivenessCheck = attached ? 0 : Date.now() + REVIEW_LIVENESS_MS;
+  let unreachableSince: number | null = null;
+  let reachedOnce = false;
+
+  const processLine = (line: string): void => {
+    if (!line.trim()) return;
+    let event: { type: string; [key: string]: unknown };
+    try { event = JSON.parse(line); } catch { return; }
+
+    if (event.type === 'assistant' && (event.message as { content?: unknown })?.content) {
+      const { content } = event.message as { content: Array<{ type: string; text?: string }> };
+      const turnText = content.map(b => (b.type === 'text' && b.text) || '').join('');
+      toolCalls.push(...toolCallsFromContent(content));
+      if (turnText) {
+        allAssistantText += turnText;
+        if (++messagesSeen > messagesOnRecord) {
+          addMessage(task.id, 'assistant', turnText, { turnId });
+          appendStreamLog(task.id, 'reviewer_output', `[Reviewer] ${turnText.slice(0, 200)}`);
+        }
+      }
+    } else if (event.type === 'result') {
+      if (typeof event.subtype === 'string') resultSubtype = event.subtype;
+      const resultText = extractResultText(event);
+      if (resultText && resultText !== allAssistantText.slice(-resultText.length)) {
+        allAssistantText += resultText;
+        if (++messagesSeen > messagesOnRecord) {
+          addMessage(task.id, 'assistant', resultText, { cost: event.total_cost_usd as number | undefined, turnId });
+        }
+      }
+      if (++resultsSeen > run.resultsCounted) {
+        const { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens } = extractTokenUsage(event);
+        getDb().transaction(() => {
+          if (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreationTokens > 0) addTokenUsage(task.id, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens);
+          updateReviewState(turnId, s => { if (s.run?.id === run.id) s.run.resultsCounted = resultsSeen; });
+        })();
+      }
+    }
+  };
+
+  /** This poller is done: nothing it does after this may be repeated by a later poll. */
+  const finish = (): void => {
+    finalized = true;
+    clearInterval(interval); // this poller's own — the map may hold the next review's
+    if (activePollers.get(pollKey) === interval) activePollers.delete(pollKey);
+  };
+  const startOver = (why: string): void => {
+    finish();
+    startReviewOver(task, turnId, why).catch(err => failReview(task, turnId, err));
+  };
+
   const poll = async () => {
-    if (polling) return;
+    if (polling || finalized) return;
     polling = true;
     try {
       const outputFile = remoteReviewerOutputPath(task.id);
       const exitFile = remoteReviewerExitCodePath(task.id);
-      const { jsonPart, exitPart, truncated } = await pollOutputAndExit(task.workspace_name, outputFile, exitFile, linesRead, undefined, task.user_id);
+      const chunk = await pollOutputAndExit(task.workspace_name, outputFile, exitFile, linesRead, undefined, task.user_id);
+      // The user took over — whoever did that already settled the task.
+      if (reviewSuperseded(task.id, turnId)) { finish(); return; }
+      unreachableSince = null;
+      reachedOnce = true;
+      const exitPart = ownExit(chunk.exitPart, run.id, 'RUNNING');
+      let { jsonPart, truncated } = chunk;
+      // Another run's output, left behind because archiving it failed.
+      if (linesRead === 0 && jsonPart.trim() && !jsonPart.startsWith(runHeader(run.id))) {
+        jsonPart = '';
+        truncated = false;
+      }
 
       if (isUnreadableOversizedLine(jsonPart, truncated)) {
         console.warn(`[auto-review] Task ${task.id}: reviewer stream event larger than ${POLL_MAX_CHUNK_BYTES} bytes — skipping it`);
@@ -4666,64 +4951,18 @@ function startReviewerPolling(task: Task, turnId: string, reviewerSessionId: str
         return;
       }
 
+      const linesBefore = linesRead;
       if (jsonPart.trim()) {
-        // No prepend — see startFilePolling: `tail` re-reads the not-yet-
-        // consumed partial line in full each poll (linesRead isn't advanced for
-        // it), so prepending the saved copy duplicated bytes and corrupted the
-        // JSON, dropping the final message that carries REVIEW_DECISION. That
-        // was the actual cause of "did not emit a structured verdict" on every
-        // completion. partialLine is still set below purely so the done-flush
-        // can recover a final line that lacks a trailing newline.
-        const fullData = jsonPart;
-        partialLine = '';
-        const allLines = fullData.split('\n');
-        // Always drop the final split element — see startFilePolling. The old
-        // conditional pop left a trailing '' (clean-boundary chunk) in allLines,
-        // and the loop's `linesRead++` counted it, over-advancing linesRead so
-        // the next `tail` skipped the next real line. That dropped the final
-        // REVIEW_DECISION-bearing message whenever a poll landed on a boundary.
+        // The final split element is never a consumed line: it is '' after a
+        // terminating newline, or a partial line that the next `tail` re-reads in
+        // full — so it is neither counted nor prepended (see startFilePolling).
+        // Kept only so a last line without a newline can be flushed below.
+        const allLines = jsonPart.split('\n');
         partialLine = allLines.pop() ?? '';
-
         for (const line of allLines) {
           linesRead++;
-          if (!line.trim()) continue;
-          let event: { type: string; [key: string]: unknown };
-          try { event = JSON.parse(line); } catch { continue; }
-
-          if (event.type === 'assistant' && (event.message as { content?: unknown })?.content) {
-            let turnText = '';
-            for (const block of (event.message as { content: Array<{ type: string; text?: string }> }).content) {
-              if (block.type === 'text' && block.text) turnText += block.text;
-            }
-            toolCalls.push(...toolCallsFromContent((event.message as { content: unknown }).content));
-            if (turnText) {
-              allAssistantText += turnText;
-              addMessage(task.id, 'assistant', turnText, { turnId });
-              appendStreamLog(task.id, 'reviewer_output', `[Reviewer] ${turnText.slice(0, 200)}`);
-            }
-          } else if (event.type === 'tool_use') {
-            const block = event as { name?: string };
-            appendStreamLog(task.id, 'tool_use', `[Reviewer] ${block.name || 'tool'}`);
-          } else if (event.type === 'result') {
-            if (typeof event.subtype === 'string') resultSubtype = event.subtype;
-            const resultText = extractResultText(event);
-            if (resultText && resultText !== allAssistantText.slice(-resultText.length)) {
-              allAssistantText += resultText;
-              addMessage(task.id, 'assistant', resultText, { cost: event.total_cost_usd as number | undefined, turnId });
-            }
-            const { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens } = extractTokenUsage(event);
-            if (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreationTokens > 0) addTokenUsage(task.id, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens);
-          }
+          processLine(line);
         }
-      }
-
-      // User interrupted this reviewer — interruptReviewer already settled the
-      // task to awaiting_feedback. Bail without finalizing so we don't route a
-      // stale verdict over that state.
-      if (reviewSuperseded(task.id, turnId)) {
-        finalized = true;
-        stopPolling(pollKey);
-        return;
       }
 
       // `!truncated`: the chunk cap means the exit file can be readable while
@@ -4731,65 +4970,60 @@ function startReviewerPolling(task: Task, turnId: string, reviewerSessionId: str
       // on a partial transcript — and flush a half-line into JSON.parse.
       const done = exitPart !== 'RUNNING' && exitPart !== '' && !truncated;
 
+      if (!done) {
+        const now = Date.now();
+        // (A reviewer just picked up again is checked as soon as its backlog is read.)
+        if (linesRead > linesBefore && nextLivenessCheck > 0) nextLivenessCheck = now + REVIEW_LIVENESS_MS;
+        else if (linesRead === linesBefore && now >= nextLivenessCheck) {
+          nextLivenessCheck = now + REVIEW_LIVENESS_MS;
+          const there = await reviewerStillThere(task, reviewerSessionId, run);
+          if (reviewSuperseded(task.id, turnId)) { finish(); return; }
+          if (!there) startOver(attached ? 'CPM restarted while this review was running, and the reviewer is gone without a result' : 'The reviewer stopped without a result');
+        }
+        return;
+      }
+
       // A credential-staging abort produces no output at all, which would
       // otherwise read as "the reviewer ran but emitted no verdict" — burning a
       // wrap-up retry and then presenting the task as reviewed when it never was.
       // Report it as the failure it is and hand the task back to the user.
-      if (done && !finalized && parseInt(exitPart, 10) === AUTH_STAGING_EXIT_CODE) {
-        finalized = true;
-        stopPolling(pollKey);
+      if (parseInt(exitPart, 10) === AUTH_STAGING_EXIT_CODE) {
+        finish();
         console.error(`[auto-review] Reviewer for task ${task.id} aborted: could not load the pinned subscription token`);
         completeTaskTurn(turnId, 'fail', 'Reviewer could not load the pinned Claude subscription token');
         addMessage(task.id, 'system', `Error: ${AUTH_STAGING_MESSAGE}`);
-        settleWithUnresolvedFindings(task);
+        settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
         return;
       }
 
-      if (done && !finalized) {
-        finalized = true;
-        stopPolling(pollKey);
-        // Flush any trailing line that never got a newline terminator. The final
-        // assistant message — which is where REVIEW_DECISION lives — can arrive
-        // as the last buffered line; without this it would be dropped and a
-        // valid verdict misread as "no decision."
-        if (partialLine.trim()) {
-          try {
-            const event = JSON.parse(partialLine) as { type: string; [key: string]: unknown };
-            if (event.type === 'assistant' && (event.message as { content?: unknown })?.content) {
-              let turnText = '';
-              for (const block of (event.message as { content: Array<{ type: string; text?: string }> }).content) {
-                if (block.type === 'text' && block.text) turnText += block.text;
-              }
-              toolCalls.push(...toolCallsFromContent((event.message as { content: unknown }).content));
-              // Mirror the in-loop path: persist the flushed text as a message so
-              // the reviewer's final output (incl. the verdict line) is visible in
-              // the conversation, not just used for routing.
-              if (turnText) {
-                allAssistantText += turnText;
-                addMessage(task.id, 'assistant', turnText, { turnId });
-              }
-            } else if (event.type === 'result') {
-              if (typeof event.subtype === 'string') resultSubtype = event.subtype;
-              const resultText = extractResultText(event);
-              // Dedup against text already captured (the in-loop path may have
-              // recorded the same final assistant text) so we don't double-append.
-              if (resultText && resultText !== allAssistantText.slice(-resultText.length)) {
-                allAssistantText += resultText;
-                addMessage(task.id, 'assistant', resultText, { cost: event.total_cost_usd as number | undefined, turnId });
-              }
-            }
-          } catch { /* not a complete JSON event — nothing to recover */ }
-        }
-        finalizeReviewer(task, turnId, reviewerSessionId, allAssistantText, resultSubtype, phase, toolCalls);
+      // Flush a trailing line that never got a newline terminator: it can be the
+      // final message, where REVIEW_DECISION lives.
+      processLine(partialLine);
+      if (attached && resultsSeen === 0) {
+        startOver('CPM restarted while this review was running, and the reviewer ended without a result');
+        return;
+      }
+      finish();
+      try {
+        finalizeReviewer(task, turnId, reviewerSessionId, allAssistantText, resultSubtype, run.phase, toolCalls);
+      } catch (err) {
+        failReview(task, turnId, err);
       }
     } catch (err) {
       console.error(`[auto-review] Poll error for task ${task.id}:`, (err as Error).message?.slice(0, 100));
+      if (reviewSuperseded(task.id, turnId)) { finish(); return; }
+      if (attached && !reachedOnce && unreachableSince === null) addMessage(task.id, 'system', UNREACHABLE_NOTE);
+      unreachableSince ??= Date.now();
+      if (Date.now() - unreachableSince > RECOVERY_WAIT_MS) {
+        finish();
+        giveUpReview(task, turnId, `the workspace could not be reached (${(err as Error).message?.slice(0, 200)})`);
+      }
     } finally {
       polling = false;
     }
   };
 
-  const interval = setInterval(poll, 3000) as unknown as NodeJS.Timeout;
+  const interval = setInterval(poll, REVIEW_POLL_INTERVAL_MS) as unknown as NodeJS.Timeout;
   activePollers.set(pollKey, interval);
   poll();
 }
@@ -4816,16 +5050,15 @@ function finalizeReviewer(
     return;
   }
 
-  // Server restarted mid-review: the in-memory context is gone. Opinion mode is
-  // the only thing that needs nothing but the text in hand.
   const stored = reviewContexts.get(turnId);
+  if (!stored) throw new Error('what is known about this review was lost');
   const cutOffNow = typeof resultSubtype === 'string' && resultSubtype.includes('max_turns');
   const ctx: ReviewContext = {
-    ...(stored ?? { mode: 'opinion' as ReviewMode, profile: null }),
-    toolCalls: [...(stored?.toolCalls ?? []), ...toolCalls],
-    cutOff: !!stored?.cutOff || cutOffNow,
+    ...stored,
+    toolCalls: [...(stored.toolCalls ?? []), ...toolCalls],
+    cutOff: !!stored.cutOff || cutOffNow,
   };
-  if (stored) reviewContexts.set(turnId, ctx);
+  reviewContexts.set(turnId, ctx);
   // A wrap-up run is a fresh process, so `allText` is only ITS output. The
   // PROOF_FILE blocks were emitted by the run before it — carry them over.
   const fullText = ctx.priorText ? `${ctx.priorText}\n${allText}` : allText;
@@ -4862,7 +5095,7 @@ function finalizeReviewer(
         completeTaskTurn(turnId, 'fail', 'Reviewer did not produce a structured decision');
         addMessage(task.id, 'system',
           "The reviewer completed its check but did not emit a structured verdict. See the reviewer's response above — proceed when ready or reply to ask for clarification.");
-        settleWithUnresolvedFindings(task);
+        settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
       });
       return;
     }
@@ -4874,7 +5107,7 @@ function finalizeReviewer(
     addMessage(task.id, 'system', cutOff
       ? `The reviewer ran out of turns (limit ${maxTurns}) before finishing its check, so it could not emit a verdict. You can raise ${ctx.mode === 'proof' ? 'CLAUDE_REVIEWER_PROOF_MAX_TURNS' : 'CLAUDE_REVIEWER_MAX_TURNS'}, reply to send it back, or mark the task complete.`
       : "The reviewer completed its check but did not emit a structured verdict. See the reviewer's response above — proceed when ready or reply to ask for clarification.");
-    settleWithUnresolvedFindings(task);
+    settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
     return;
   }
 
@@ -4888,12 +5121,31 @@ function failReview(task: Task, turnId: string, err: unknown): void {
   console.error(`[auto-review] Review failed for task ${task.id}:`, msg);
   completeTaskTurn(turnId, 'fail', `Review verification failed: ${msg}`);
   addMessage(task.id, 'system', `The review could not be completed (${msg}). The reviewer's output is above — proceed when ready or reply to ask for clarification.`);
-  settleWithUnresolvedFindings(task);
+  settleWithUnresolvedFindings(task, { holdCompletion: 'unfinished' });
 }
 
 /** Run a command in the task's workspace (ssh, or a local shell for the local workspace). */
 function workspaceExec(task: Task): Exec {
   return (cmd, timeoutMs = 20000, maxBuffer) => sshExec(task.workspace_name, cmd, timeoutMs, task.user_id, maxBuffer);
+}
+
+/**
+ * ProofIO for the reviewer run being verified, which remembers the tests it writes
+ * into the worktree. When a CPM restart cut this verification short, those are still
+ * there; they are removed first, or each would read as "a file already exists".
+ */
+async function reviewProofIO(task: Task, turnId: string, profile: TestProfile): Promise<ProofIO> {
+  const io = makeProofIO(workspaceExec(task), task.worktree_path!, profile);
+  const state = getReviewState(turnId);
+  const run = state?.run?.id ?? '';
+  for (const f of state?.proofFiles ?? []) if (f.run === run) await io.remove(f.path);
+  return {
+    ...io,
+    write: async (path, content) => {
+      updateReviewState(turnId, s => { s.proofFiles.push({ run, path }); });
+      await io.write(path, content);
+    },
+  };
 }
 
 /**
@@ -4918,7 +5170,7 @@ async function completeReview(
     issues: decision.issues ?? [],
     files: extractProofFiles(fullText),
     profile,
-    io: makeProofIO(workspaceExec(task), task.worktree_path!, profile),
+    io: await reviewProofIO(task, turnId, profile),
     deadline: Date.now() + PROOF_BUDGET_MS,
   });
   // Verification runs tests over ssh — long enough for the user to have interrupted.
@@ -4979,14 +5231,14 @@ async function finishRepair(task: Task, turnId: string, text: string): Promise<v
   const ctx = reviewContexts.get(turnId);
   const pending = ctx?.pending;
   if (!ctx || !pending || !ctx.profile) {
-    throw new Error('the pending review state was lost (server restart?)');
+    throw new Error('the pending review state was lost');
   }
   const { profile } = ctx;
 
   const idxs = pending.verified.map((v, i) => (repairable([v]).length ? i : -1)).filter(i => i >= 0);
   const files = extractProofFiles(text);
   const { issues } = assignRepairFiles(idxs.map(i => pending.verified[i].issue), files);
-  const reverified = await verifyProofs({ issues, files, profile, io: makeProofIO(workspaceExec(task), task.worktree_path!, profile), deadline: Date.now() + PROOF_BUDGET_MS });
+  const reverified = await verifyProofs({ issues, files, profile, io: await reviewProofIO(task, turnId, profile), deadline: Date.now() + PROOF_BUDGET_MS });
   if (reviewSuperseded(task.id, turnId)) return;
 
   const merged = pending.verified.slice();
@@ -5002,8 +5254,15 @@ async function finishRepair(task: Task, turnId: string, text: string): Promise<v
  * evidence (routeReview), not by the reviewer's own `outcome`. `envProblem` says
  * the tests could not run (see reviewEnvironmentProblem): unless a finding was
  * confirmed anyway, the review is then `unverified`, not a pass.
+ *
+ * One transaction: a CPM that dies halfway leaves either a review without a verdict,
+ * which is recovered, or one that is recorded and routed completely.
  */
-export function routeVerifiedReview(
+export function routeVerifiedReview(...args: Parameters<typeof applyVerdict>): void {
+  getDb().transaction(() => applyVerdict(...args))();
+}
+
+function applyVerdict(
   task: Task,
   turnId: string,
   decision: ReviewDecision,
@@ -5230,6 +5489,7 @@ function handBackForFixes(task: Task, issueTexts: string[], profile: TestProfile
     : formatHandoffIssueTexts(issueTexts);
   addMessage(task.id, 'system', handoffText, { kind: 'review_handoff', meta: { count: handoffCount, confirmed: confirmedCount } });
   setActiveTaskTurnRole(task.id, 'implementer');
+  setPendingResume(task.id, retryPrompt); // for a CPM restart before the launch, see continueAfterTurn
   launchTask(refreshed, true, retryPrompt).catch(err => {
     console.error(`[auto-review] Failed to re-launch implementer for task ${task.id}:`, (err as Error).message?.slice(0, 200));
     settleWithUnresolvedFindings(refreshed);
@@ -5277,12 +5537,14 @@ ${lines.join('\n').slice(0, REVIEW_CONTEXT_CHAR_BUDGET)}
  * is exactly the case where it isn't. It is conditional on something actually
  * being open, so an ordinary deferred completion still flushes untouched.
  */
-function settleWithUnresolvedFindings(task: Task, opts: { holdCompletion?: 'partial' | 'unverified' } = {}): void {
+function settleWithUnresolvedFindings(task: Task, opts: { holdCompletion?: 'partial' | 'unverified' | 'unfinished' } = {}): void {
   const current = getTask(task.id) ?? task;
   if (current.pending_complete && opts.holdCompletion) {
-    // A partial or unverified review is not the "review passed" a deferred completion waits for.
+    // None of these is the "review passed" a deferred completion waits for.
     setPendingComplete(task.id, false);
-    addMessage(task.id, 'system', opts.holdCompletion === 'unverified'
+    addMessage(task.id, 'system', opts.holdCompletion === 'unfinished'
+      ? 'Pending completion cancelled — the review did not finish, so there is no verdict on the change. Review again, or complete the task yourself.'
+      : opts.holdCompletion === 'unverified'
       ? 'Pending completion cancelled — the review is unverified: its tests could not run, so nothing was checked. Fix the environment and review again, or complete the task yourself.'
       : 'Pending completion cancelled — the review was only partial, so part of the change has not been reviewed. Review the remaining files or complete the task yourself.');
   } else if (current.pending_complete && hasOpenBlockingFindings(task.id)) {
@@ -5662,14 +5924,7 @@ export function finalizeTask(task: Task, resultError: string | null, turnId?: st
       // The implementer's turn is over: bring its preview up to date. Fire-and-
       // forget — whatever the preview does must not hold up what follows.
       firePreviewRestart(task.id);
-      onImplementerTurnComplete(task, turnId).catch(err => {
-        console.error(`[auto-review] Error in post-implementer hook for task ${task.id}:`, (err as Error).message?.slice(0, 200));
-        if (turnId && !isCurrentRun(task.id, turnId)) return;
-        setActiveTaskTurnRole(task.id, null);
-        updateTaskStatus(task.id, 'awaiting_feedback');
-        fireCheckpoint(task.id);
-        processQueue(task.workspace_id).catch(() => {});
-      });
+      onImplementerTurnComplete(task, turnId).catch(err => failAfterTurn(task, turnId, err));
     } else {
       console.log(`[claude-poller] Task ${task.id} finalized with no response — re-queuing`);
       addMessage(task.id, 'system', 'Claude exited without producing a response. Re-queued for automatic retry.');
@@ -5678,6 +5933,18 @@ export function finalizeTask(task: Task, resultError: string | null, turnId?: st
       processQueue(task.workspace_id).catch(() => {});
     }
   }
+}
+
+/** What follows an implementer turn broke: hand the task back to the user. */
+function failAfterTurn(task: Task, turnId: string | null | undefined, err: unknown): void {
+  console.error(`[auto-review] Error in post-implementer hook for task ${task.id}:`, (err as Error).message?.slice(0, 200));
+  // It had got as far as opening the review, which then has to be closed as well.
+  if (openReviewerTurn(task.id)) { failReviewerLaunch(task, err); return; }
+  if (turnId && !isCurrentRun(task.id, turnId)) return;
+  setActiveTaskTurnRole(task.id, null);
+  updateTaskStatus(task.id, 'awaiting_feedback');
+  fireCheckpoint(task.id);
+  processQueue(task.workspace_id).catch(() => {});
 }
 
 /** Extract text from a result event's result field (string or content blocks array). */
@@ -5830,6 +6097,19 @@ function extractTokenUsage(event: { [key: string]: unknown }): { inputTokens: nu
 }
 
 /**
+ * One-shot read of the implementer's whole turn, so it needs a far bigger budget
+ * than the 1MB `execFile` default. Lines are capped for the same reason as in the
+ * poller: an over-length event degrades to one skipped line instead of eating the
+ * buffer. Empty when there is no such file.
+ */
+function readWholeOutput(task: Task): Promise<string> {
+  return sshExec(task.workspace_name,
+    `cut -b 1-${RECOVERY_MAX_LINE_BYTES} ${shellEscape(remoteOutputPath(task.id))} 2>/dev/null || true`,
+    30000, task.user_id, RECOVERY_EXEC_MAX_BUFFER,
+  );
+}
+
+/**
  * Read remaining output from a task that finished while the server was down.
  * Returns whether a terminal `result` event was observed and any error from it.
  */
@@ -5837,19 +6117,15 @@ async function processRemainingOutput(task: Task): Promise<{ resultSeen: boolean
   let resultSeen = false;
   let resultError: string | null = null;
   try {
-    const outputFile = remoteOutputPath(task.id);
-    // One-shot read of a whole turn, so it needs a far bigger budget than the
-    // 1MB `execFile` default — which used to make this throw on any turn over
-    // 1MB and, because the catch below only logs, silently discard the entire
-    // recovered turn. Lines are capped for the same reason as in the poller: an
-    // over-length event degrades to one skipped line instead of eating the
-    // buffer.
-    const output = await sshExec(task.workspace_name,
-      `cut -b 1-${RECOVERY_MAX_LINE_BYTES} ${shellEscape(outputFile)} 2>/dev/null`,
-      30000, task.user_id, RECOVERY_EXEC_MAX_BUFFER,
-    );
-
+    const output = await readWholeOutput(task);
     if (!output) return { resultSeen, resultError };
+
+    // The turn that is open never got to write anything: this is still the output of
+    // the one before it, which is on record already.
+    const openTurnId = activeImplementerTurnId(task.id);
+    if (openTurnId && output.startsWith('{"type":"cpm_run"') && !output.startsWith(runHeader(openTurnId))) {
+      return { resultSeen, resultError };
+    }
 
     // Stage 1: parse all events into staging arrays WITHOUT touching the DB.
     // Only if we successfully extract ≥1 message do we wipe existing

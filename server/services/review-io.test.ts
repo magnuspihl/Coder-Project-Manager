@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getReviewDiff, getReviewDiffInfo, hasBranchChanges, makeProofIO, makeVerificationIO, isScratchDir, type Exec } from './review-io.js';
 import { rerunProof, routeReview, verifyProofs } from './review-proof.js';
@@ -122,9 +122,16 @@ test('verification: lists the change\'s tests, compares them with the original c
       "test('greets people with hello', () => { assert.equal(greet('Bo'), 'hello Bo'); });\n" +
       "test('includes the name', () => { assert.ok(greet('Bo').includes('Bo')); });\n");
     const before = git(dir, 'status', '--porcelain');
-    const scratchBefore = readdirSync(tmpdir()).filter(f => f.startsWith('tmp.'));
+    // Its own place for scratch directories: other programs make some in the shared one all the time.
+    const scratch = join(dir, '..', `${basename(dir)}-tmp`);
+    mkdirSync(scratch);
+    let scratchUsed = false;
+    const ownExec: Exec = (command, ...rest) => {
+      scratchUsed ||= command.includes(`${scratch}/tmp.`);
+      return exec(`export TMPDIR='${scratch}'; ${command}`, ...rest);
+    };
 
-    const v = await buildVerification({ profile: { ...PROFILE, suite: '"src/**/*.test.ts"' }, io: makeVerificationIO(exec, dir, { ...PROFILE, suite: '"src/**/*.test.ts"' }) });
+    const v = await buildVerification({ profile: { ...PROFILE, suite: '"src/**/*.test.ts"' }, io: makeVerificationIO(ownExec, dir, { ...PROFILE, suite: '"src/**/*.test.ts"' }) });
 
     assert.deepEqual(v.problems, []);
     const byName = Object.fromEntries(v.tests.map(t => [t.name, t]));
@@ -135,8 +142,9 @@ test('verification: lists the change\'s tests, compares them with the original c
     assert.deepEqual([v.suite?.passed, v.suite?.failed, v.suite?.error], [2, 0, undefined]);
 
     assert.equal(git(dir, 'status', '--porcelain'), before, 'the worktree is untouched');
-    assert.deepEqual(readdirSync(tmpdir()).filter(f => f.startsWith('tmp.')), scratchBefore, 'no scratch directory is left behind');
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    assert.ok(scratchUsed, 'a scratch directory was made there');
+    assert.deepEqual(readdirSync(scratch).filter(f => f.startsWith('tmp.')), [], 'no scratch directory is left behind');
+  } finally { for (const d of [dir, `${dir}-tmp`]) rmSync(d, { recursive: true, force: true }); }
 });
 
 test('verification: a test that imports a module the change adds is "new_code" before it, not "not_runnable"', { skip }, async () => {

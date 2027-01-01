@@ -106,7 +106,7 @@ test('a verification starting while the preview is installing waits for that ins
   const preview = startPreview(project);
   try {
     assert.match(preview.out, /installing/, 'the preview decided to install (no marker)');
-    await waitFor(() => project.read().includes('npm ci'));
+    await waitFor(() => project.read().includes('npm ci') && !tsxPresent(project)); // it logs first, then removes node_modules
     // This is the overlap from task c426e065: mid-install, the runner is gone.
     assert.equal(tsxPresent(project), false, 'while the preview\'s npm ci runs, node_modules has no tsx — a test run now would fail');
 
