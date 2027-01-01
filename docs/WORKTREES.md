@@ -57,13 +57,24 @@ changes for the lifetime of a task.
 
 ### Completion (Mark Complete)
 
-1. Inside the worktree: `git add -A && git commit -m "..."`
-2. `git push -u origin task/{slug}-{shortid}`
-3. Open + complete a PR via the detected git host:
-   - **GitHub** (default / fallback): `gh pr create` (or reuse existing) → `gh pr merge --merge --delete-branch`
+1. Refuse if there are unresolved conflicts (see below). This comes before `git add -A`, which marks every conflict as resolved.
+2. Inside the worktree: `git add -A && git commit -m "..."`. A merge that is resolved but not yet committed is concluded here.
+3. Fetch and merge the default branch into the task branch. If that fails, the same remote script runs `git merge --abort`, so the worktree is back at the commit from step 2 and nothing is lost. The conflicting files are named in the system message. A merge CPM did not start is never aborted.
+4. `git push -u origin task/{slug}-{shortid}`
+5. Open + complete a PR via the detected git host:
+   - **GitHub** (default / fallback): `gh pr create` (or reuse existing) → `gh pr merge --merge`, then delete the remote branch
    - **Azure DevOps**: driven over the REST API with `curl` (no `az` CLI needed — nothing to install). Create the PR (or reuse the active one), then `PATCH status=completed` with `completionOptions.deleteSourceBranch` + `mergeStrategy=noFastForward`, and poll the PR status until ADO reports it `completed` (completion is async). Authenticates via HTTP Basic using the workspace's `ADO_PAT` (the same token that pre-authenticates git over HTTPS); the auth header is built remotely so the PAT never leaves the workspace.
-4. `git worktree remove ~/.cpm/worktrees/task-{uuid} --force`
-5. Task status → `completed`, `worktree_path` → `NULL`
+6. Task status → `completed`. The worktree is kept until the task is deleted, so the task can be reopened.
+
+**Unresolved conflicts** are unmerged paths, or `<<<<<<<` / `>>>>>>>` lines that the task adds — committed, staged, or not yet added. "Adds" means compared with the default branch: a file that already has such text there (docs, test fixtures) blocks nothing. A task that adds such a file on purpose declares it with Git's own attribute for this, in `.gitattributes`:
+
+```
+test/fixtures/conflict.txt conflict-marker-size=32
+```
+
+Git then writes real conflicts in that file with 32-character markers, and completion looks for those instead. A lone `=======` is not checked, because it is also a Markdown/reStructuredText heading underline.
+
+Two requests to complete the same task share one attempt; see SPEC.md, section 3.
 
 The provider is detected from `git config remote.origin.url` and stored on the task as `git_provider` (`github` / `azure` / `unknown`). Anything that isn't recognised as Azure DevOps falls through to the `gh` flow, preserving the prior unconditional behaviour (e.g. GitHub Enterprise).
 
@@ -88,7 +99,7 @@ resolving an ordinary conflict.
 | Agent may (and is expected to, when there's a git problem) | Why it's safe |
 |---|---|
 | `git add` / `git commit` in its own worktree | The clean-tree path checks whether HEAD is already on `origin/{default}` and pushes + PRs the commits when it isn't |
-| `git fetch`, merge/rebase the default branch in to resolve conflicts | Completion runs that merge anyway — doing it early only removes work from step 2 |
+| `git fetch`, merge/rebase the default branch in to resolve conflicts | Completion runs that merge anyway — doing it early only removes work from step 3 |
 | Fixing the index, `.gitignore`, `git stash` (popped before the turn ends) | Never leaves the remote or moves HEAD |
 | Read-only: `status`, `diff`, `log`, `show`, `rev-parse`, `gh pr view/list/diff` | — |
 

@@ -80,8 +80,9 @@ Four nullable columns on `tasks`:
 | `github_issue_title` | Cached for display; also becomes the task title (`#N: <title>`), which is why issue-backed tasks skip LLM title generation. |
 | `github_issue_url` | Cached for display. |
 
-- **Complete → close.** `closeIssueForCompletedTask` runs from both completion paths: the
-  `/tasks/:id/complete` route and `processQueue`'s deferred `pending_complete` flush.
+- **Complete → close.** `closeIssueForCompletedTask` runs on every completion — the
+  `/tasks/:id/complete` route, the MCP `complete_task` tool and `processQueue`'s deferred
+  `pending_complete` flush all go through `services/complete-task.ts`.
 - **Reopen → reopen.** `reopenIssueForTask` runs from `/tasks/:id/reopen`.
 
 Both are **best-effort and never fatal**. The task has already changed state by the time they run,
@@ -146,7 +147,7 @@ Project Manager is working on this"). Stored in `workspace_settings.issue_progre
 | Event | Label |
 | --- | --- |
 | Issue-backed task created — "+ Issue" or the label watcher | added |
-| Task completed (either completion path — runs inside `closeIssueForCompletedTask`, *before* the close, so it comes off even when closing is refused) | removed |
+| Task completed (every completion path — runs inside `closeIssueForCompletedTask`, *before* the close, so it comes off even when closing is refused) | removed |
 | Task deleted | removed |
 | Task reopened / restored (restore only if it wasn't completed) | re-added |
 

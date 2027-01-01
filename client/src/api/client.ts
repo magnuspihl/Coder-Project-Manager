@@ -261,6 +261,10 @@ export interface Task {
   review_loop_count: number;
   active_turn_role: 'implementer' | 'reviewer' | null;
   pending_complete?: number;
+  /** Set while the task is being completed — by anyone, on any device. */
+  completing_since?: string | null;
+  /** Why the last completion failed; null once it is retried or a new turn starts. */
+  completion_error?: string | null;
   session_initialized?: number;
   total_input_tokens: number;
   total_output_tokens: number;
@@ -821,15 +825,23 @@ export const replyToTask = (
   taskId: string,
   message: string,
   attachmentIds?: string[],
-  opts?: { completeAfter?: boolean },
 ) =>
   request<{ task: Task }>(`/api/tasks/${taskId}/reply`, {
     method: 'POST',
     body: JSON.stringify({
       message,
       ...(attachmentIds?.length ? { attachmentIds } : {}),
-      ...(opts?.completeAfter ? { completeAfter: true } : {}),
     }),
+  });
+
+/**
+ * After a completion failed on git: have the agent resolve it. The server writes
+ * the prompt, and completes the task by itself once the agent's turn ends.
+ */
+export const resolveGitIssues = (taskId: string) =>
+  request<{ task: Task }>(`/api/tasks/${taskId}/reply`, {
+    method: 'POST',
+    body: JSON.stringify({ kind: 'resolve_git_issues', completeAfter: true }),
   });
 
 export async function uploadFiles(files: File[]): Promise<AttachmentInfo[]> {

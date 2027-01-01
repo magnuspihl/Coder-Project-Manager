@@ -29,3 +29,10 @@ test('sleeping tasks are left out of the number of tasks awaiting the user', () 
   assert.equal(awaitingUserCount({ awaiting_feedback: 3, sleeping: 2 }), 1);
   assert.equal(awaitingUserCount({ awaiting_feedback: 3 }), 3, 'a server that does not send the number yet');
 });
+
+test('a task being completed is shown as "Completing…", whatever its stored status is', () => {
+  const since = '2027-01-01T00:00:00.000Z';
+  assert.equal(statusLabel(displayStatus({ status: 'awaiting_feedback', completing_since: since })), 'Completing…');
+  assert.equal(statusLabel(displayStatus({ status: 'failed', completing_since: since })), 'Completing…', 'a retry');
+  assert.equal(statusLabel(displayStatus({ status: 'awaiting_feedback', completing_since: null })), 'awaiting feedback');
+});

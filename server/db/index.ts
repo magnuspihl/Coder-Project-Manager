@@ -715,6 +715,11 @@ export function getDb(): Database.Database {
   if (!wsCols4.some(c => c.name === 'preview_detected_command')) {
     db.exec("ALTER TABLE workspace_settings ADD COLUMN preview_detected_command TEXT");
   }
+  for (const col of ['completing_since', 'completion_error']) {
+    if (!(db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).some(c => c.name === col)) {
+      db.exec(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`);
+    }
+  }
   for (const col of ['preview_status', 'preview_error', 'preview_command', 'preview_started_at']) {
     if (!tasksCols9.some(c => c.name === col)) {
       db.exec(`ALTER TABLE tasks ADD COLUMN ${col} TEXT`);

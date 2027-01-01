@@ -4,7 +4,6 @@ import {
   getStreamLog,
   replyToTask,
   applyFixesToTask,
-  completeTask,
   reopenTask,
   retryTask,
   reviewTask,
@@ -67,6 +66,7 @@ import { playChime } from '../utils/chime';
 import { displayStatus, startedNeedingUser, statusLabel } from '../utils/taskStatus';
 import { playListenChime } from '../utils/listenChime';
 import RateLimitBanner from './RateLimitBanner';
+import CompletionFailure from './CompletionFailure';
 import { useDraft } from '../hooks/useDraft';
 import { useWorkspacePreview } from '../hooks/useWorkspacePreview';
 import WorkspacePreviewPanel, { PreviewToggleButton } from './WorkspacePreviewPanel';
@@ -305,6 +305,7 @@ const STATUS_COLORS: Record<string, string> = {
   queued: 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400',
   working: 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400',
   awaiting_feedback: 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-400',
+  completing: 'bg-teal-100 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300',
   completed: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
   failed: 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400',
   sleeping: 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300',
@@ -383,6 +384,11 @@ interface TaskDetailModalProps {
   taskId: string;
   onClose: () => void;
   onTaskChanged?: () => void;
+  /** Complete the task; resolves to the updated task, or null if it failed. Lives in the list, so it outlasts this view. */
+  onComplete: (taskId: string) => Promise<Task | null>;
+  /** A completion requested from this page is under way (the task itself says so for all others). */
+  completeRequested: boolean;
+  completeRequestError?: string;
 }
 
 function CoverageNotes({ cov }: { cov?: ReviewCoverage }) {
@@ -401,8 +407,13 @@ function CoverageNotes({ cov }: { cov?: ReviewCoverage }) {
   );
 }
 
-export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: TaskDetailModalProps) {
+export default function TaskDetailModal({ taskId, onClose, onTaskChanged, onComplete, completeRequested, completeRequestError }: TaskDetailModalProps) {
   const [task, setTask] = useState<Task | null>(null);
+  const completing = completeRequested || !!task?.completing_since;
+  const completingRef = useRef(completing);
+  completingRef.current = completing;
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const [messages, setMessages] = useState<Message[]>([]);
   const [streamLog, setStreamLog] = useState<StreamLogEntry[]>([]);
   const [logOpen, setLogOpen] = useState(false);
@@ -430,7 +441,6 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
   const [switchingAutoReview, setSwitchingAutoReview] = useState(false);
   const [audit, setAudit] = useState<AuditView | null>(null);
   const [switchingAudit, setSwitchingAudit] = useState(false);
-  const [completing, setCompleting] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const [wakeBusy, setWakeBusy] = useState(false);
   // Ticks only while a wake-up is armed, so the "waking in 12m" countdown keeps
@@ -477,7 +487,6 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
   const [dismissNote, setDismissNote] = useState('');
   const [unresolvedOpen, setUnresolvedOpen] = useState(false);
   const [expandedFindings, setExpandedFindings] = useState<Set<string>>(new Set());
-  const [resolvingGitIssues, setResolvingGitIssues] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastParticipantsJsonRef = useRef('');
 
@@ -658,7 +667,7 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
       poll().finally(() => {
         if (cancelled) return;
         const anyPRunning = participantsRef.current.some(p => p.running);
-        const pollMs = (taskStatusRef.current === 'working' || anyPRunning) ? 3000 : 10000;
+        const pollMs = (taskStatusRef.current === 'working' || anyPRunning || completingRef.current) ? 3000 : 10000;
         timer = setTimeout(tick, pollMs);
       });
     };
@@ -812,9 +821,9 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
         if (editingTitleRef.current) return;
         closeModal();
       }
-      if (e.altKey && e.key === 'c' && taskStatusRef.current === 'awaiting_feedback' && !completing) {
+      if (e.altKey && e.key === 'c' && taskStatusRef.current === 'awaiting_feedback') {
         e.preventDefault();
-        handleComplete();
+        void handleCompleteRef.current();
       }
     };
     window.addEventListener('keydown', handleKey);
@@ -1328,28 +1337,6 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
     }
   };
 
-  const handleResolveGitIssues = async () => {
-    if (resolvingGitIssues || sending) return;
-    setResolvingGitIssues(true);
-    try {
-      // completeAfter: once the agent finishes fixing, completion runs
-      // automatically — under the workspace lock, right after the fix — so
-      // another task can't advance the default branch and re-break the merge
-      // before a manual "Retry completion" click.
-      await replyToTask(taskId,
-        'The git operations failed when completing this task. Please review the error messages above and resolve any git issues (push conflicts, merge errors, branch protection issues, uncommitted changes, etc.). Once resolved, completion will run automatically.',
-        undefined,
-        { completeAfter: true },
-      );
-      onTaskChanged?.();
-      await loadData();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to send request');
-    } finally {
-      setResolvingGitIssues(false);
-    }
-  };
-
   const handleRollback = async (checkpoint: TaskCheckpoint) => {
     if (rollingBack) return;
     if (!confirm(
@@ -1371,28 +1358,17 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
   };
 
   const handleComplete = async () => {
-    setCompleting(true);
-    try {
-      const { task: updated } = await completeTask(taskId);
-      if (forkPrMode && updated?.pr_url) {
-        // A draft PR was opened rather than merged — keep the task open so the
-        // user sees the link now rather than having to dig it out of the
-        // workspace list later.
-        setTask(updated);
-        onTaskChanged?.();
-      } else {
-        closeAndNotify();
-      }
-    } catch (err: unknown) {
-      if (err instanceof Error && err.message.includes('uncommitted')) {
-        alert(err.message);
-      } else {
-        closeAndNotify();
-      }
-    } finally {
-      setCompleting(false);
-    }
+    if (completing || task?.pending_complete) return;
+    const updated = await onComplete(taskId);
+    // The user may have left, or opened another task, while it ran.
+    if (!mountedRef.current) return;
+    // Stay when it failed, to show why — and when a draft PR was opened rather than
+    // merged, so the user sees the link now. Otherwise the task is done here.
+    if (!updated || (forkPrMode && updated.pr_url)) await loadData();
+    else closeModal();
   };
+  const handleCompleteRef = useRef(handleComplete);
+  handleCompleteRef.current = handleComplete;
 
   const handleRetry = async () => {
     await retryTask(taskId);
@@ -2476,6 +2452,23 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
     );
   };
 
+  const shownStatus = completing ? 'completing' : task ? displayStatus(task) : '';
+  const completingNotice = (
+    <div role="status" className="flex items-center gap-2 text-sm px-3 py-2 rounded-md bg-teal-50 dark:bg-teal-900/20 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-200">
+      <span className="shrink-0 animate-spin h-3.5 w-3.5 border-2 border-teal-600 dark:border-teal-400 border-t-transparent rounded-full" />
+      <span>{forkPrMode ? 'Opening draft PR…' : 'Completing…'} You can leave this view; the list shows how it goes.</span>
+    </div>
+  );
+  const completionFailure = task && (
+    <CompletionFailure
+      task={task}
+      requestError={completeRequestError}
+      completing={completing}
+      onRetry={() => void handleComplete()}
+      onResolving={() => { onTaskChanged?.(); void loadData(); }}
+    />
+  );
+
   return (
     <div
       ref={overlayRef}
@@ -2516,8 +2509,8 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
                   </h2>
                 )}
                 <div className="flex items-center gap-2 mt-1 flex-wrap">
-                  <span className={`text-xs px-2 py-0.5 rounded-full ${STATUS_COLORS[displayStatus(task)] || ''}`}>
-                    {statusLabel(displayStatus(task))}
+                  <span className={`text-xs px-2 py-0.5 rounded-full ${STATUS_COLORS[shownStatus] || ''}`}>
+                    {statusLabel(shownStatus)}
                   </span>
                   {displayStatus(task) === 'sleeping' && (
                     <span className="text-xs text-indigo-600 dark:text-indigo-400" title={task.wake_note || undefined}>⏰ {timeUntil(task.wake_at!)}</span>
@@ -3348,7 +3341,8 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
                       </div>
                     </div>
                   )}
-                  {!!task.pending_complete && (
+                  {completing ? completingNotice : completionFailure}
+                  {!!task.pending_complete && !completing && (
                     <div className="text-xs px-3 py-2 rounded-md bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300">
                       Completion is queued — will finalize once the task running in the main checkout finishes. Replying below will cancel the pending completion.
                     </div>
@@ -3572,7 +3566,7 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
                         )}
                         <button
                           type="submit"
-                          disabled={sending || (!reply.trim() && uploadedAttachmentIds.length === 0) || anyParticipantRunning}
+                          disabled={sending || (completing && !targetParticipantId) || (!reply.trim() && uploadedAttachmentIds.length === 0) || anyParticipantRunning}
                           className="bg-blue-600 text-white text-sm px-4 py-2 rounded-md hover:bg-blue-700 disabled:opacity-50"
                         >
                           {sending ? 'Sending...' : 'Reply (Ctrl+Enter)'}
@@ -3592,7 +3586,7 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
                         task.github_issue_number ? `Also closes GitHub issue #${task.github_issue_number}.` : '',
                       ].filter(Boolean).join(' ') || undefined}
                     >
-                      {task.pending_complete ? 'Completion queued…' : completing ? (forkPrMode ? 'Opening draft PR...' : 'Completing...') : forkPrMode ? (
+                      {completing ? (forkPrMode ? 'Opening draft PR…' : 'Completing…') : task.pending_complete ? 'Completion queued…' : forkPrMode ? (
                         <>Draft PR<span className="hidden sm:inline"> (Alt+C)</span></>
                       ) : (
                         <>Complete<span className="hidden sm:inline"> (Alt+C)</span></>
@@ -3736,32 +3730,7 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged }: Task
                       ) : null}
                     </div>
                   ) : task.failed_reason === 'git_error' ? (
-                    <div className="space-y-2">
-                      <div className="text-sm text-orange-700 dark:text-orange-300 bg-orange-50 dark:bg-orange-900/20 border border-orange-300 dark:border-orange-700 p-3 rounded-md">
-                        <div className="font-medium mb-1">Git operation failed</div>
-                        <div className="text-xs">
-                          The git operations failed when completing this task — see the conversation above for details.
-                          Ask the agent to resolve the issues (completion then runs automatically), or fix them manually and retry completion.
-                        </div>
-                      </div>
-                      <div className="flex gap-2 flex-wrap">
-                        <button
-                          onClick={handleResolveGitIssues}
-                          disabled={resolvingGitIssues || sending}
-                          className="bg-orange-600 text-white text-sm px-4 py-2 rounded-md hover:bg-orange-700 disabled:opacity-50 transition-colors"
-                        >
-                          {resolvingGitIssues ? 'Asking agent…' : 'Resolve git issues & complete'}
-                        </button>
-                        <button
-                          onClick={handleComplete}
-                          disabled={completing}
-                          className="text-sm text-gray-600 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 px-3 py-2 disabled:opacity-50"
-                          title="Retry the completion step — use this after manually resolving git issues"
-                        >
-                          {completing ? 'Retrying…' : 'Retry completion'}
-                        </button>
-                      </div>
-                    </div>
+                    completing ? completingNotice : completionFailure
                   ) : (
                     <>
                       {task.failed_reason && (

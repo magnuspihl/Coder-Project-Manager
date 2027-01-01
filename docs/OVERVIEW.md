@@ -116,7 +116,8 @@ The **session UUID** is the thread of continuity:
 
 Each task runs in its own **git worktree** on its own branch (see `WORKTREES.md`),
 so multiple tasks in one workspace never step on each other. "Mark Complete"
-commits → pushes → opens a PR → merges → removes the worktree.
+commits → merges the default branch in → pushes → opens a PR → merges it. The worktree
+is kept until the task is deleted.
 
 ```mermaid
 flowchart LR
@@ -124,7 +125,7 @@ flowchart LR
     T -->|runs in| WT["git worktree<br/>~/.cpm/worktrees/task-uuid"]
     T -->|gets| PORTS["port range<br/>40000–40999 (chunks of 10)"]
     WT -->|branched from| MAIN[origin/default branch]
-    T -->|Mark Complete| PR[commit → push → PR → merge → remove worktree]
+    T -->|Mark Complete| PR[commit → merge default branch → push → PR → merge]
 ```
 
 ---

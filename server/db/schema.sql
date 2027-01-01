@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   model TEXT,
   claude_account_id TEXT,
   pending_complete INTEGER NOT NULL DEFAULT 0,
+  -- Set while a completion is running or waiting for the workspace lock, and why
+  -- the last one failed. See services/complete-task.ts.
+  completing_since TEXT,
+  completion_error TEXT,
   source TEXT,
   client_label TEXT,
   -- Agent-scheduled self-resume ("wake-up"). See parseWakeRequestForTask.
