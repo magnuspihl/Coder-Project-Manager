@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { resolveGitIssues, type Task } from '../api/client';
+import { completionFailureReason, type UnrecordedFailure } from '../utils/completionFailure';
 
 /** The server's reason, with its `backticked` names shown as code. */
 function Reason({ text }: { text: string }) {
@@ -9,7 +10,7 @@ function Reason({ text }: { text: string }) {
 interface Props {
   task: Task;
   /** A failure the server did not record on the task, e.g. the request never reached it. */
-  requestError?: string;
+  requestError?: UnrecordedFailure | null;
   completing: boolean;
   onRetry: () => void;
   /** The agent has been asked and the task has changed. */
@@ -22,7 +23,7 @@ interface Props {
 export default function CompletionFailure({ task, requestError, completing, onRetry, onResolving, compact }: Props) {
   const [asking, setAsking] = useState(false);
   const gitError = task.status === 'failed' && task.failed_reason === 'git_error';
-  const reason = task.completion_error || requestError;
+  const reason = completionFailureReason(task, requestError);
   if (completing || !(gitError || (task.status === 'awaiting_feedback' && reason))) return null;
 
   const queued = !!task.pending_complete;

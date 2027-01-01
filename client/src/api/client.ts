@@ -15,7 +15,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
       throw new Error('Session expired');
     }
     const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error || `Request failed: ${res.status}`);
+    throw Object.assign(new Error(body.error || `Request failed: ${res.status}`), { status: res.status });
   }
 
   return res.json();

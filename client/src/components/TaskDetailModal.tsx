@@ -67,6 +67,7 @@ import { displayStatus, startedNeedingUser, statusLabel } from '../utils/taskSta
 import { playListenChime } from '../utils/listenChime';
 import RateLimitBanner from './RateLimitBanner';
 import CompletionFailure from './CompletionFailure';
+import type { UnrecordedFailure } from '../utils/completionFailure';
 import { useDraft } from '../hooks/useDraft';
 import { useWorkspacePreview } from '../hooks/useWorkspacePreview';
 import WorkspacePreviewPanel, { PreviewToggleButton } from './WorkspacePreviewPanel';
@@ -385,10 +386,10 @@ interface TaskDetailModalProps {
   onClose: () => void;
   onTaskChanged?: () => void;
   /** Complete the task; resolves to the updated task, or null if it failed. Lives in the list, so it outlasts this view. */
-  onComplete: (taskId: string) => Promise<Task | null>;
+  onComplete: (task: Task) => Promise<Task | null>;
   /** A completion requested from this page is under way (the task itself says so for all others). */
   completeRequested: boolean;
-  completeRequestError?: string;
+  completeRequestError?: UnrecordedFailure | null;
 }
 
 function CoverageNotes({ cov }: { cov?: ReviewCoverage }) {
@@ -1358,8 +1359,8 @@ export default function TaskDetailModal({ taskId, onClose, onTaskChanged, onComp
   };
 
   const handleComplete = async () => {
-    if (completing || task?.pending_complete) return;
-    const updated = await onComplete(taskId);
+    if (!task || completing || task.pending_complete) return;
+    const updated = await onComplete(task);
     // The user may have left, or opened another task, while it ran.
     if (!mountedRef.current) return;
     // Stay when it failed, to show why — and when a draft PR was opened rather than

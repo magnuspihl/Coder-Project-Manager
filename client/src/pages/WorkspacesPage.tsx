@@ -52,6 +52,7 @@ import { awaitingUserCount, displayStatus, startedNeedingUser, statusLabel } fro
 import { useDraft, useSessionState } from '../hooks/useDraft';
 import TaskDetailModal from '../components/TaskDetailModal';
 import CompletionFailure from '../components/CompletionFailure';
+import { unrecordedFailure, type UnrecordedFailure } from '../utils/completionFailure';
 import IssueTaskModal from '../components/IssueTaskModal';
 import MarkdownComposer from '../components/MarkdownComposer';
 import PendingFiles from '../components/PendingFiles';
@@ -322,7 +323,7 @@ export default function WorkspacesPage() {
   // busy feedback; the other task actions return near-instantly.
   // (A completion started elsewhere is known from `completing_since` on the task.)
   const [completingTaskIds, setCompletingTaskIds] = useState<Set<string>>(new Set());
-  const [completeErrors, setCompleteErrors] = useState<Record<string, string>>({});
+  const [completeErrors, setCompleteErrors] = useState<Record<string, UnrecordedFailure | null>>({});
   const [newTaskWorkspaceId, setNewTaskWorkspaceId] = useSessionState<string | null>('newTaskWorkspaceId', null);
   // Workspace whose GitHub issue browser is open ("+ Issue"). Shares the model
   // and subscription pickers with the inline composer below, so only one of the
@@ -777,14 +778,15 @@ export default function WorkspacesPage() {
    * the view, so "Completing…" and a failure are still shown after leaving it.
    * Returns the updated task, or null if it failed.
    */
-  const runComplete = async (taskId: string): Promise<Task | null> => {
+  const runComplete = async (task: Task): Promise<Task | null> => {
+    const taskId = task.id;
     setCompletingTaskIds(prev => new Set(prev).add(taskId));
     setCompleteErrors(({ [taskId]: _old, ...rest }) => rest);
     let updated: Task | null = null;
     try {
       ({ task: updated } = await completeTask(taskId));
     } catch (err: unknown) {
-      setCompleteErrors(prev => ({ ...prev, [taskId]: err instanceof Error ? err.message : 'The request failed' }));
+      setCompleteErrors(prev => ({ ...prev, [taskId]: unrecordedFailure(err, task) }));
     }
     // Only let go once the list has the outcome, or the button would flash back.
     void loadData().finally(() => setCompletingTaskIds(prev => {
@@ -1237,7 +1239,7 @@ export default function WorkspacesPage() {
         task={task}
         requestError={completeErrors[task.id]}
         completing={isCompleting(task)}
-        onRetry={() => void runComplete(task.id)}
+        onRetry={() => void runComplete(task)}
         onResolving={() => void loadData()}
       />
       {(portsByTaskId[task.id]?.length ?? 0) > 0 && (
@@ -1278,7 +1280,7 @@ export default function WorkspacesPage() {
           )}
           {task.status === 'awaiting_feedback' && (
             <button
-              onClick={(e) => { e.stopPropagation(); void runComplete(task.id); }}
+              onClick={(e) => { e.stopPropagation(); void runComplete(task); }}
               disabled={!!task.pending_complete || isCompleting(task)}
               className={`p-1.5 text-white rounded transition-colors disabled:opacity-50 ${forkPrSettings[task.workspace_id] ? 'bg-amber-600 hover:bg-amber-700' : 'bg-green-600 hover:bg-green-700'}`}
               title={isCompleting(task) ? (forkPrSettings[task.workspace_id] ? 'Opening draft PR…' : 'Completing — merging the task branch…') : task.pending_complete ? 'Completion queued — will finalize once the working task finishes' : `${forkPrSettings[task.workspace_id] ? 'Open draft PR' : 'Mark Complete'}${task.github_issue_number ? ` (also closes issue #${task.github_issue_number})` : ''}`}
