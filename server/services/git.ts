@@ -3,7 +3,7 @@ import { getValidCoderTokenForUser } from './sessions.js';
 import { getWorkspaceStatusByName } from './coder.js';
 import {
   addMessage, getTask, getMessages, createTaskCheckpoint,
-  markMessagesStaleAfter, setPendingRollbackNote, type Task, type TaskCheckpoint,
+  markMessagesStaleAfter, setPendingRollbackNote, setCompletionError, type Task, type TaskCheckpoint,
 } from './tasks.js';
 import { getDb } from '../db/index.js';
 import { resolveGhPrTarget, type GhPrTarget } from './github-pr-target.js';
@@ -1029,6 +1029,166 @@ async function isLandedOnDefault(
   }
 }
 
+/** Tell the user why completion did not go through: in the conversation, and on the task for the list and the API. */
+function reportBlocked(taskId: string, reason: string): void {
+  addMessage(taskId, 'system', reason);
+  setCompletionError(taskId, reason);
+}
+
+/** "`a.ts`, `b.ts` and 3 more files" */
+function listFiles(files: string[]): string {
+  const shown = files.slice(0, 20).map(f => `\`${f}\``).join(', ');
+  const more = files.length - 20;
+  return more > 0 ? `${shown} and ${more} more file${more === 1 ? '' : 's'}` : shown;
+}
+
+/** Run a multi-line script under `sh`, whatever the workspace user's login shell is. */
+function shScript(dir: string, lines: string[]): string {
+  return `cd ${shellEscape(dir)} && sh -c ${shellEscape(lines.join('\n'))}`;
+}
+
+/** The lines of `output` that start with `tag `, without it. Under a PTY anything else may be mixed in. */
+function taggedLines(output: string, tag: string): string[] {
+  return output.split(/\r?\n/).filter(l => l.startsWith(`${tag} `)).map(l => l.slice(tag.length + 1));
+}
+
+async function isMergeInProgress(ws: string, dir: string, userId: string | null): Promise<boolean> {
+  const out = await coderSsh(ws, shScript(dir, ['git rev-parse -q --verify MERGE_HEAD >/dev/null && echo "CPM-MERGE yes"; true']), GIT_T_READ, userId);
+  return taggedLines(out, 'CPM-MERGE').length > 0;
+}
+
+/**
+ * What in the worktree looks like a conflict nobody resolved: unmerged paths, or
+ * files to which THIS TASK adds conflict markers — committed, staged, unstaged or
+ * untracked. Changes nothing: the files are staged in a temporary copy of the index.
+ *
+ * A file that has the same text on the default branch (docs, test fixtures) is
+ * not the task's doing. So a file only counts when markers are added compared
+ * with every version of the default branch the task may have them from: where the
+ * branch left it, its current tip, and the commit being merged in, if any.
+ * A marker line that is merely moved within a file is not added: it offsets the
+ * identical line removed there. Only identical ones, so that a real conflict is
+ * not hidden by an example that was deleted from the same file.
+ *
+ * Only `<<<<<<<` and `>>>>>>>` count. A lone `=======` is also how Markdown and
+ * reStructuredText underline a heading. The length is Git's own per-path
+ * `conflict-marker-size` attribute (7 by default), which exists for files that
+ * hold such text on purpose — so setting it is how a task may add one.
+ */
+async function findUnresolvedConflicts(
+  ws: string, dir: string, defaultRef: string, userId: string | null,
+): Promise<{ unmerged: string[]; withMarkers: string[] }> {
+  const [remote, ...branch] = defaultRef.split('/');
+  const diff =
+    // --text: files marked `-diff` (lockfiles, often) can hold conflicts too, and -G skips them without it.
+    `git -c core.quotePath=false diff --cached --text -M -U0 --no-color --no-ext-diff --no-textconv ` +
+    `--src-prefix=a/ --dst-prefix=b/ -G"^(<{7,}|>{7,})"`;
+  const out = await coderSsh(ws, shScript(dir, [
+    `U=$(git -c core.quotePath=false diff --name-only --diff-filter=U) || exit 1`,
+    `if [ -n "$U" ]; then printf '%s\\n' "$U" | sed 's/^/CPM-UNMERGED /'; exit 0; fi`,
+    `git fetch ${remote} ${shellEscape(branch.join('/'))} || exit 1`,
+    `T=$(mktemp -d "\${TMPDIR:-/tmp}/cpm-complete.XXXXXX") || exit 1`,
+    `trap 'rm -rf "$T"' EXIT`,
+    `I=$(git rev-parse --git-path index) || exit 1`,
+    `if [ -f "$I" ]; then cp "$I" "$T/index" || exit 1; fi`,
+    `GIT_INDEX_FILE="$T/index" git add -A || exit 1`,
+    `against() {`,
+    `  GIT_INDEX_FILE="$T/index" ${diff} "$1" > "$T/diff" || exit 1`,
+    `  echo "CPM-BASE $1"`,
+    `  grep -aE '^(diff --git |@@ |[+]{3} |[-+](<{7,}|>{7,})([[:space:]]|$))' "$T/diff" | sed 's/^/CPM-DIFF /'`,
+    `}`,
+    `TIP=$(git rev-parse --verify ${shellEscape(defaultRef)}) || exit 1`,
+    `against "$TIP"`,
+    `if B=$(git merge-base HEAD "$TIP"); then against "$B"; fi`,
+    `if M=$(git rev-parse -q --verify MERGE_HEAD) && git merge-base --is-ancestor "$M" "$TIP"; then against "$M"; fi`,
+    `exit 0`,
+  ]), GIT_T_NETWORK, userId, 32 * 1024 * 1024);
+
+  const unmerged = taggedLines(out, 'CPM-UNMERGED');
+  if (unmerged.length > 0) return { unmerged, withMarkers: [] };
+
+  // Per baseline: file → marker line → how often it is added, minus how often it is removed.
+  const perBase: Array<Map<string, Map<string, number>>> = [];
+  let file = '';
+  let inHeader = false;
+  for (const line of out.split(/\r?\n/)) {
+    if (line.startsWith('CPM-BASE ')) { perBase.push(new Map()); continue; }
+    if (!line.startsWith('CPM-DIFF ')) continue;
+    const text = line.slice('CPM-DIFF '.length);
+    if (text.startsWith('diff --git ')) { inHeader = true; file = ''; }
+    else if (text.startsWith('@@ ')) inHeader = false;
+    // Git ends the name with a tab when it contains a space, and quotes unusual ones.
+    else if (inHeader) file = text.replace(/^\+\+\+ "?b\//, '').replace(/"?\t?$/, '');
+    else if (/^[-+][<>]/.test(text)) {
+      const files = perBase[perBase.length - 1];
+      const lines = files.get(file) ?? new Map<string, number>();
+      files.set(file, lines);
+      const marker = text.slice(1).trimEnd();
+      lines.set(marker, (lines.get(marker) ?? 0) + (text[0] === '+' ? 1 : -1));
+    }
+  }
+  if (perBase.length === 0) throw new Error('could not check the worktree for unresolved conflicts');
+  const addedSizes = (files: Map<string, Map<string, number>>, f: string): number[] =>
+    [...(files.get(f) ?? [])].filter(([, net]) => net > 0).map(([marker]) => /^[<>]+/.exec(marker)![0].length);
+  const suspects = [...perBase[0].keys()].filter(f => perBase.every(files => addedSizes(files, f).length > 0));
+  if (suspects.length === 0) return { unmerged: [], withMarkers: [] };
+
+  const attrs = taggedLines(await coderSsh(ws, shScript(dir, [
+    `for f in ${suspects.map(shellEscape).join(' ')}; do`,
+    `  echo "CPM-SIZE $(git check-attr conflict-marker-size -- "$f" | sed 's/.*: //')"`,
+    `done`,
+  ]), GIT_T_READ, userId), 'CPM-SIZE');
+  return {
+    unmerged: [],
+    withMarkers: suspects.filter((f, i) => addedSizes(perBase[0], f).includes(parseInt(attrs[i], 10) || 7)),
+  };
+}
+
+/**
+ * Merge the default branch into the task branch before pushing, so the branch is
+ * up to date and the PR has no conflicts. In fork-PR mode `defaultRef` is on
+ * `upstream` (the real target repo), so conflicts are caught against the base the
+ * PR will land on.
+ *
+ * Returns null, or why it failed. A merge that fails is undone in the same remote
+ * script, so that losing the connection (or CPM) in between cannot leave it half
+ * done: a later completion would commit it, conflict markers included. Everything
+ * the task had was committed just before, so undoing it loses nothing.
+ */
+async function mergeDefaultBranch(ws: string, dir: string, defaultRef: string, userId: string | null): Promise<string | null> {
+  const [remote, ...branch] = defaultRef.split('/');
+  let out: string;
+  try {
+    out = await coderSsh(ws, shScript(dir, [
+      // Never touch a merge that CPM did not start.
+      `if git rev-parse -q --verify MERGE_HEAD >/dev/null; then echo "a merge is already in progress"; exit 1; fi`,
+      `git fetch ${remote} ${shellEscape(branch.join('/'))} || exit 1`,
+      `git merge ${shellEscape(defaultRef)} --no-edit && exit 0`,
+      // No MERGE_HEAD: git refused before it started, and there is nothing to undo.
+      `git rev-parse -q --verify MERGE_HEAD >/dev/null || exit 1`,
+      `git -c core.quotePath=false diff --name-only --diff-filter=U | sed 's/^/CPM-CONFLICT /'`,
+      `git merge --abort`,
+      `if git rev-parse -q --verify MERGE_HEAD >/dev/null; then echo "CPM-MERGE stuck"; else echo "CPM-MERGE undone"; fi`,
+      `exit 0`,
+    ]), GIT_T_NETWORK, userId);
+  } catch (err: any) {
+    return `Cannot complete: failed to merge \`${defaultRef}\` into the task branch before pushing: ${err.message}. ` +
+      `Resolve the issue in the worktree (\`${dir}\`) and retry completion.`;
+  }
+  const [state] = taggedLines(out, 'CPM-MERGE');
+  if (!state) return null;
+
+  const files = taggedLines(out, 'CPM-CONFLICT');
+  const what = files.length > 0
+    ? `merging \`${defaultRef}\` into the task branch conflicts in ${listFiles(files)}.`
+    : `merging \`${defaultRef}\` into the task branch failed: ${truncate(out.split(/\r?\n/).filter(l => !l.startsWith('CPM-')).join('\n'), 500)}.`;
+  return state === 'undone'
+    ? `Cannot complete: ${what} CPM has undone the merge: the worktree is back at the task's last commit, with all of its work, and nothing was pushed or merged. ` +
+      `The default branch has to be merged into the task branch, and the conflicts resolved, before the task can be completed.`
+    : `Cannot complete: ${what} CPM could not undo the merge, so it is still in progress in \`${dir}\`. Nothing was pushed. ` +
+      `Finish it, or undo it with \`git merge --abort\`, then complete the task again.`;
+}
+
 /**
  * After a task is marked complete:
  * - Remote allowed: commit in worktree, push, open PR, merge, verify merge landed, pull main.
@@ -1073,7 +1233,7 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
         const loc = task.git_branch
           ? `on branch \`${task.git_branch}\` in the worktree \`${dir}\``
           : `in \`${dir}\``;
-        addMessage(task.id, 'system',
+        reportBlocked(task.id,
           `Cannot complete automatically — remote git operations are disabled for this workspace, so CPM will not commit, push, open a PR, or merge. You handle git manually here.\n\n` +
           `Your changes are preserved ${loc} exactly as-is — nothing has been discarded, and the worktree is kept until you delete this task. ` +
           `Commit and integrate them into your default branch yourself, then mark this task complete (or delete it once you're done).`
@@ -1090,6 +1250,25 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
     // `upstream` when configured, not the fork's own `origin` — see
     // resolveBaseRemote. The push itself always still targets `origin` (the fork).
     const baseRemote = await resolveBaseRemote(ws, dir, forkPrMode, userId);
+
+    // Before anything is staged: `git add -A` marks every conflict as resolved.
+    const defaultRef = `${baseRemote}/${await getDefaultBranch(ws, dir, userId, baseRemote)}`;
+    const conflicts = await findUnresolvedConflicts(ws, dir, defaultRef, userId);
+    if (conflicts.unmerged.length > 0) {
+      reportBlocked(task.id,
+        `Cannot complete: there are unresolved conflicts in ${listFiles(conflicts.unmerged)}, from a merge CPM did not start. ` +
+        `CPM has left the worktree (\`${dir}\`) exactly as it is. Finish that merge, or undo it, then complete the task again.`
+      );
+      return 'git_error';
+    }
+    if (conflicts.withMarkers.length > 0) {
+      reportBlocked(task.id,
+        `Cannot complete: this task's changes add conflict markers (\`<<<<<<<\` / \`>>>>>>>\`) in ${listFiles(conflicts.withMarkers)}. ` +
+        `Nothing was committed or merged. Resolve them, then complete the task again. ` +
+        `If a file is meant to contain such text, say so in \`.gitattributes\`: \`<path> conflict-marker-size=32\`.`
+      );
+      return 'git_error';
+    }
 
     // Determine branch name
     let branchName = task.git_branch;
@@ -1131,7 +1310,7 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
       const defaultBranch = await getDefaultBranch(ws, dir, userId, baseRemote);
       const currentBranch = (await sshExec(ws, `cd ${shellEscape(dir)} && git rev-parse --abbrev-ref HEAD`, GIT_T_READ)).trim();
       if (currentBranch !== defaultBranch) {
-        addMessage(task.id, 'system',
+        reportBlocked(task.id,
           `Cannot complete: workspace is on branch \`${currentBranch}\` instead of \`${defaultBranch}\`. ` +
           `The agent appears to have switched branches mid-task. Please reconcile manually before completing.`
         );
@@ -1146,7 +1325,7 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
       try {
         await sshExec(ws, `cd ${shellEscape(dir)} && git checkout -b ${shellEscape(branchName)}`, GIT_T_INDEX);
       } catch (err: any) {
-        addMessage(task.id, 'system',
+        reportBlocked(task.id,
           `Cannot complete: could not create branch \`${branchName}\`: ${err.message}.`
         );
         return 'git_error';
@@ -1185,7 +1364,8 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
     try {
       await sshExec(ws, `cd ${shellEscape(dir)} && git add -A`, GIT_T_INDEX);
       const staged = await sshExec(ws, `cd ${shellEscape(dir)} && git diff --cached --name-only`, GIT_T_INDEX);
-      if (staged.trim()) {
+      // A resolved merge is concluded even when it changes nothing on this side.
+      if (staged.trim() || await isMergeInProgress(ws, dir, userId)) {
         const freshTask = getTask(task.id) || task;
         await sshExec(ws,
           `cd ${shellEscape(dir)} && git commit -m ${shellEscape(freshTask.title || 'Task changes')}`,
@@ -1193,29 +1373,15 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
         );
       }
     } catch (err: any) {
-      addMessage(task.id, 'system', `Cannot complete: git commit failed: ${err.message}`);
+      reportBlocked(task.id, `Cannot complete: git commit failed: ${err.message}`);
       return 'git_error';
     }
 
-    // Merge the default branch into the task branch before pushing so the
-    // branch is up-to-date and the resulting PR has no conflicts. In fork-PR
-    // mode this merges from `upstream` (the real target repo) rather than the
-    // fork's own `origin`, so conflicts are caught against the actual base the
-    // PR will land on.
+    // Before pushing, so that the PR has no conflicts. See mergeDefaultBranch.
     if (task.worktree_path) {
-      const defaultForMerge = await getDefaultBranch(ws, dir, userId, baseRemote);
-      try {
-        await sshExec(ws,
-          `cd ${shellEscape(dir)} && ` +
-          `git fetch ${baseRemote} ${shellEscape(defaultForMerge)} && ` +
-          `git merge ${baseRemote}/${shellEscape(defaultForMerge)} --no-edit`,
-          GIT_T_NETWORK,
-        );
-      } catch (mergeErr: any) {
-        addMessage(task.id, 'system',
-          `Cannot complete: failed to merge \`${baseRemote}/${defaultForMerge}\` into task branch before pushing: ${mergeErr.message}. ` +
-          `Resolve any conflicts in the worktree (\`${dir}\`) and retry.`
-        );
+      const failed = await mergeDefaultBranch(ws, dir, defaultRef, userId);
+      if (failed) {
+        reportBlocked(task.id, failed);
         return 'git_error';
       }
     }
@@ -1261,7 +1427,7 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
           `Push reported an error (${truncate(pushErr.message, 300)}), but \`origin/${branchName}\` is already at \`${branchTip.slice(0, 8)}\` — the push landed. Continuing.`
         );
       } else {
-        addMessage(task.id, 'system',
+        reportBlocked(task.id,
           `Cannot complete: changes committed on branch \`${branchName}\` but push failed: ${pushErr.message}. ` +
           `Resolve the push issue and retry completion.`
         );
@@ -1322,7 +1488,7 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
     let outcome: PrOutcome;
     if (provider === 'azure') {
       if (!remote?.azure) {
-        addMessage(task.id, 'system',
+        reportBlocked(task.id,
           `Cannot complete: changes were pushed to branch \`${branchName}\`, but the Azure DevOps organization/project/repository could not be parsed from the git remote. ` +
           `Open and complete the PR manually, then mark this task complete.`
         );
@@ -1339,7 +1505,7 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
       if (baseRemote !== 'origin') {
         baseUrl = (await detectGitRemote(ws, dir, userId, baseRemote))?.webUrl ?? null;
         if (!baseUrl) {
-          addMessage(task.id, 'system',
+          reportBlocked(task.id,
             `Cannot complete: changes were pushed to branch \`${branchName}\`, but the \`${baseRemote}\` remote's repository could not be read, so the PR target is unknown. ` +
             `Check \`git remote -v\` in the workspace and retry completion.`
           );
@@ -1377,7 +1543,7 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
           GIT_T_NETWORK,
         );
       } catch {
-        addMessage(task.id, 'system',
+        reportBlocked(task.id,
           `Cannot complete: the merge could not be verified on \`${baseRemote}/${defaultBranch}\` — commit \`${branchTip.slice(0, 8)}\` is not part of the remote default branch yet. ` +
           `The worktree has been kept. Check the PR state and retry completion.`
         );
@@ -1407,7 +1573,7 @@ async function runTaskCompletionGit(task: Task): Promise<boolean | 'git_error'> 
     return true;
   } catch (err: any) {
     const reason = `Git completion failed: ${err.message || err}`;
-    addMessage(task.id, 'system', `Error: ${reason}`);
+    reportBlocked(task.id, `Error: ${reason}`);
     return 'git_error';
   }
 }
@@ -1532,7 +1698,7 @@ async function completePrGitHub(
         );
         return { kind: 'nothing-to-merge' };
       }
-      addMessage(taskId, 'system',
+      reportBlocked(taskId,
         `Cannot complete: PR creation failed for branch \`${branchName}\`: ${msg}.${authNoteFor(msg)} Resolve the issue and retry completion.`
       );
       return { kind: 'blocked' };
@@ -1584,7 +1750,7 @@ async function completePrGitHub(
     // is what a tokenless `gh` looks like. When the re-query DID answer, its
     // mergeable/mergeStateStatus is the real reason and must not be contradicted.
     const stateQueryFailed = !state && !mergeable && !mergeStateStatus;
-    addMessage(taskId, 'system',
+    reportBlocked(taskId,
       `Cannot complete: PR merge failed for \`${branchName}\`${detail}: ${mergeErr.message}.` +
       `${authNoteIf(stateQueryFailed || isGhAuthFailure(String(mergeErr?.message || '')))} ` +
       `Resolve any conflicts / required checks / branch-protection rules on the PR and retry completion.`
@@ -1632,8 +1798,8 @@ async function completePrAzure(
       `${reposBase}/pullrequests?searchCriteria.sourceRefName=${encodeURIComponent(sourceRef)}` +
       `&searchCriteria.targetRefName=${encodeURIComponent(targetRef)}&searchCriteria.status=active&${apiVer}`;
     const res = await adoApi(ws, 'GET', url);
-    if (res.curlMissing) { addMessage(taskId, 'system', curlMissingMsg); return null; }
-    if (isAdoAuthError(res)) { addMessage(taskId, 'system', authErrMsg); return null; }
+    if (res.curlMissing) { reportBlocked(taskId, curlMissingMsg); return null; }
+    if (isAdoAuthError(res)) { reportBlocked(taskId, authErrMsg); return null; }
     if (res.status >= 200 && res.status < 300) {
       try {
         const data = JSON.parse(res.body);
@@ -1658,8 +1824,8 @@ async function completePrAzure(
       description: prBody,
       isDraft: !!opts?.draft,
     });
-    if (res.curlMissing) { addMessage(taskId, 'system', curlMissingMsg); return { kind: 'blocked' }; }
-    if (isAdoAuthError(res)) { addMessage(taskId, 'system', authErrMsg); return { kind: 'blocked' }; }
+    if (res.curlMissing) { reportBlocked(taskId, curlMissingMsg); return { kind: 'blocked' }; }
+    if (isAdoAuthError(res)) { reportBlocked(taskId, authErrMsg); return { kind: 'blocked' }; }
     if (res.status >= 200 && res.status < 300) {
       try { prId = JSON.parse(res.body).pullRequestId; } catch { /* handled below */ }
       if (prId != null) addMessage(taskId, 'system', `${opts?.draft ? 'Draft pull' : 'Pull'} request created: ${prWebUrl(prId)}`);
@@ -1669,7 +1835,7 @@ async function completePrAzure(
       if (prId != null) addMessage(taskId, 'system', `Existing active pull request found: ${prWebUrl(prId)}`);
     }
     if (prId == null) {
-      addMessage(taskId, 'system',
+      reportBlocked(taskId,
         `Cannot complete: PR creation failed for branch \`${branchName}\` (HTTP ${res.status}): ${truncate(res.body, 300)}. Resolve the issue and retry completion.`
       );
       return { kind: 'blocked' };
@@ -1704,8 +1870,8 @@ async function completePrAzure(
 
   const patchRes = await adoApi(ws, 'PATCH', `${reposBase}/pullrequests/${prId}?${apiVer}`, patchBody);
   let patchErr = '';
-  if (patchRes.curlMissing) { addMessage(taskId, 'system', curlMissingMsg); return { kind: 'blocked' }; }
-  if (isAdoAuthError(patchRes)) { addMessage(taskId, 'system', authErrMsg); return { kind: 'blocked' }; }
+  if (patchRes.curlMissing) { reportBlocked(taskId, curlMissingMsg); return { kind: 'blocked' }; }
+  if (isAdoAuthError(patchRes)) { reportBlocked(taskId, authErrMsg); return { kind: 'blocked' }; }
   if (!(patchRes.status >= 200 && patchRes.status < 300)) {
     patchErr = `HTTP ${patchRes.status}: ${truncate(patchRes.body, 300)}`;
   }
@@ -1728,7 +1894,7 @@ async function completePrAzure(
     return { kind: 'completed', verifyByGit: false };
   }
 
-  addMessage(taskId, 'system',
+  reportBlocked(taskId,
     `Cannot complete: the Azure DevOps PR for \`${branchName}\` could not be completed` +
     `${finalStatus ? ` (status: ${finalStatus})` : ''}${patchErr ? ` — ${patchErr}` : ''}. ` +
     `It may require approvals or have merge conflicts / branch policies — resolve them on the PR (${prWebUrl(prId)}) and retry completion.`

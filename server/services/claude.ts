@@ -1,11 +1,11 @@
 import { spawn, execFile, ChildProcess } from 'child_process';
 import { createReadStream, createWriteStream, promises as fsPromises } from 'fs';
 import { randomUUID } from 'crypto';
-import { updateTaskStatus, addMessage, addTokenUsage, recordContextTokens, getMessages, getNextQueuedTask, getWorkingTask, getWorkingTaskCount, getMaxConcurrent, getTask, deleteCurrentSessionAssistantMessages, updateMessageCost, buildTaskParticipantContext, buildTaskMentionInstruction, updateTaskParticipantProjectDir, getTaskParticipants, getTaskParticipant, getPendingCompletionTask, setPendingComplete, markSessionInitialized, createTaskTurn, getTaskTurns, getLatestTaskTurn, completeTaskTurn, setActiveTaskTurnRole, incrementReviewLoopCount, resetReviewLoopCount, createTaskRequestFromTask, createReviewFindings, setTaskVerification, getReviewFinding, type ReviewFinding, type NewFinding, setTurnReview, setFindingProof, hasOpenBlockingFindings, getReviewFindings, getFindingsInFlight, closeOutstandingOnPass, getDismissedFindings, getPriorFindings, getUserReplies, findingRef, findFindingByRef, verifyClaimedFixes, reraiseReviewFinding, reopenUnreportedFindings, setReviewFindingState, queueTaskResume, hasAgentAnswered, resetTaskSession, setTaskWake, clearTaskWake, incrementTaskWakeCount, getTasksWithPendingWake, consumePendingRollbackNote, type Task, type TaskParticipant } from './tasks.js';
+import { updateTaskStatus, addMessage, addTokenUsage, recordContextTokens, getMessages, getNextQueuedTask, getWorkingTask, getWorkingTaskCount, getMaxConcurrent, getTask, deleteCurrentSessionAssistantMessages, updateMessageCost, buildTaskParticipantContext, buildTaskMentionInstruction, updateTaskParticipantProjectDir, getTaskParticipants, getTaskParticipant, setPendingComplete, markSessionInitialized, createTaskTurn, getTaskTurns, getLatestTaskTurn, completeTaskTurn, setActiveTaskTurnRole, incrementReviewLoopCount, resetReviewLoopCount, createTaskRequestFromTask, createReviewFindings, setTaskVerification, getReviewFinding, type ReviewFinding, type NewFinding, setTurnReview, setFindingProof, hasOpenBlockingFindings, getReviewFindings, getFindingsInFlight, closeOutstandingOnPass, getDismissedFindings, getPriorFindings, getUserReplies, findingRef, findFindingByRef, verifyClaimedFixes, reraiseReviewFinding, reopenUnreportedFindings, setReviewFindingState, queueTaskResume, hasAgentAnswered, resetTaskSession, setTaskWake, clearTaskWake, incrementTaskWakeCount, getTasksWithPendingWake, consumePendingRollbackNote, type Task, type TaskParticipant } from './tasks.js';
 import { findUserWorkspaceByName, findUserWorkspaceById, getWorkspacesForUser } from './workspace-cache.js';
 import { getDb } from '../db/index.js';
-import { handleTaskLaunchGit, handleTaskResumeGit, handleTaskCompletionGit, fetchGitHubToken, isRemoteAllowed, recordTurnCheckpoint } from './git.js';
-import { closeIssueForCompletedTask } from './github-issues.js';
+import { flushPendingCompletions } from './complete-task.js';
+import { handleTaskLaunchGit, handleTaskResumeGit, fetchGitHubToken, isRemoteAllowed, recordTurnCheckpoint } from './git.js';
 import { emitWakesPaused } from './webhooks.js';
 import { getOllamaBaseUrl } from './models.js';
 import { getAttachmentsByTask, getAttachmentsByMessage, createAgentOutputAttachment, hasAgentOutputAttachment, sha256Hex, MAX_FILE_SIZE, type Attachment } from '../routes/uploads.js';
@@ -2482,38 +2482,7 @@ export async function withWorkspaceLock<T>(workspaceId: string, fn: () => Promis
 export async function processQueue(workspaceId: string): Promise<void> {
   await withWorkspaceLock(workspaceId, async () => {
     // Flush tasks whose completion was deferred and is no longer blocked.
-    let pending = getPendingCompletionTask(workspaceId);
-    while (pending) {
-      try {
-        const allowed = await handleTaskCompletionGit(pending);
-        // Check 'git_error' BEFORE the truthy branch: it is a (truthy) string, so
-        // `if (allowed)` would otherwise swallow it and mark a git-failed completion
-        // as `completed`. Mirrors the route handler's ordering in routes/tasks.ts.
-        if (allowed === 'git_error') {
-          setPendingComplete(pending.id, false);
-          addMessage(pending.id, 'system', 'Queued completion could not proceed — see the task messages above for the specific reason, then retry.');
-          updateTaskStatus(pending.id, 'failed', 'git_error');
-        } else if (allowed) {
-          setPendingComplete(pending.id, false);
-          updateTaskStatus(pending.id, 'completed');
-          // Close the GitHub issue this task was created from, if any — the same
-          // step the manual /complete route runs. No-op for every other task.
-          await closeIssueForCompletedTask(pending.id).catch(() => {});
-          // Free the port range (shuts down the task's preview server). The worktree
-          // is kept until the task is deleted.
-          await endTaskCleanup(pending).catch(() => {});
-        } else {
-          // allowed === false: intentional block (e.g. remote-disabled with uncommitted changes)
-          // Leave the task in its current state so the user can complete manually.
-          setPendingComplete(pending.id, false);
-          addMessage(pending.id, 'system', 'Queued completion could not proceed — see the task messages above for the specific reason, then retry.');
-        }
-      } catch (err: any) {
-        setPendingComplete(pending.id, false);
-        addMessage(pending.id, 'system', `Queued completion failed: ${err?.message || err}. Please retry.`);
-      }
-      pending = getPendingCompletionTask(workspaceId);
-    }
+    await flushPendingCompletions(workspaceId);
 
     // Launch queued tasks up to the concurrency limit
     const maxConcurrent = getMaxConcurrent(workspaceId);

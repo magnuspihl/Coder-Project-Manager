@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { requireAuth, requireTaskAccess } from '../middleware/auth.js';
 import { getAccount } from '../services/claude-accounts.js';
 
@@ -20,7 +20,6 @@ import {
   getTaskCostUsd,
   getTaskCostsByWorkspace,
   getWorkingTask,
-  getCompletionBlocker,
   getWorkingTaskCount,
   getMaxConcurrent,
   setPendingComplete,
@@ -56,15 +55,17 @@ import { auditEnabled, auditView, countImplementerTurns, getLatestAudit, setTask
 import { findingById, findingTaskPrompt } from '../services/audit-report.js';
 import { formatFindingForImplementer, PROOF_INSTRUCTIONS } from '../services/review-proof.js';
 import { sendFindingsToImplementer } from '../services/fix-send.js';
+import { buildResolveGitPrompt } from '../services/resolve-git-prompt.js';
 import { buildFixRequestText, REVIEW_FIX_REPLY_PREFIX } from '../services/message-kinds.js';
 import { processQueue, cancelTask, interruptTask, getTaskActivity, getRateLimitInfo, getTaskStreamLog, getTaskStreamLogAfter, launchTaskParticipant, isTaskParticipantRunning, getTaskParticipantActivity, stopTaskParticipant, endTaskCleanup, triggerTaskHostCatchUp, triggerTaskParticipantCatchUp, withWorkspaceLock, triggerManualReview, triggerManualAudit, wakeTaskNow, startFullVerification, FINDING_REPORT_FORMAT, requestPreviewRestart, getPreviewLog } from '../services/claude.js';
 import { MAX_LOG_LINES } from '../services/preview.js';
 import { getWorkspace, CoderAuthError } from '../services/coder.js';
 import { deleteSession, refreshAccessToken } from '../services/sessions.js';
-import { handleTaskCompletionGit, handleTaskReopenGit, checkoutTaskBranch, removeTaskWorktree, isWorkspaceRunning, rollbackTaskToCheckpoint } from '../services/git.js';
+import { completeTask, COMPLETING_ERROR } from '../services/complete-task.js';
+import { handleTaskReopenGit, checkoutTaskBranch, removeTaskWorktree, isWorkspaceRunning, rollbackTaskToCheckpoint } from '../services/git.js';
 import {
   resolveWorkspaceRepo, getIssueDetail, buildIssuePrompt, GitHubError,
-  closeIssueForCompletedTask, reopenIssueForTask, applyIssueProgressLabel, clearIssueProgressLabel,
+  reopenIssueForTask, applyIssueProgressLabel, clearIssueProgressLabel,
   type TaskIssueLink,
 } from '../services/github-issues.js';
 import { linkAttachmentsToTask, getAttachmentsByTask } from './uploads.js';
@@ -90,6 +91,20 @@ function runInBackground(label: string, fn: () => Promise<void>): void {
 // own (identical 404 for missing vs. not-owned). Individual routes keep their
 // own requireAuth — this only adds the ownership gate.
 router.use('/tasks/:taskId', requireAuth, requireTaskAccess);
+
+// A new turn or a rollback would change the worktree under a running completion,
+// and its status would be overwritten when that completion ends — losing the
+// user's message. Refuse instead.
+router.post([
+  '/tasks/:taskId/reply', '/tasks/:taskId/retry', '/tasks/:taskId/findings/fix', '/tasks/:taskId/review',
+  '/tasks/:taskId/reset-session', '/tasks/:taskId/compact-session', '/tasks/:taskId/checkpoints/:checkpointId/rollback',
+], (req: Request, res: Response, next: NextFunction) => {
+  if (req.task?.completing_since) {
+    res.status(409).json({ error: COMPLETING_ERROR });
+    return;
+  }
+  next();
+});
 
 // List tasks for a workspace
 router.get('/workspaces/:workspaceId/tasks', requireAuth, (req: Request, res: Response) => {
@@ -468,7 +483,10 @@ router.post('/tasks/:taskId/reply', requireAuth, async (req: Request, res: Respo
     res.status(400).json({ error: 'fixIssues must be an array of strings' });
     return;
   }
-  const message: unknown = isFixRequest
+  // Likewise "Let the agent resolve it", after a completion failed on git.
+  const message: unknown = kind === 'resolve_git_issues'
+    ? buildResolveGitPrompt(task, getMessages(task.id))
+    : isFixRequest
     ? buildFixRequestText((fixIssues as string[] | undefined) ?? [], typeof fixSummary === 'string' ? fixSummary : undefined)
     : req.body.message;
   if (!message || typeof message !== 'string') {
@@ -493,7 +511,7 @@ router.post('/tasks/:taskId/reply', requireAuth, async (req: Request, res: Respo
   // conversational task rack up unbounded automated review rounds. Explicit
   // "review again" / "fix these" actions still refill it.
 
-  // `completeAfter` (used by "resolve git issues & complete"): finalize the task
+  // `completeAfter` (used by "Let the agent resolve it"): finalize the task
   // automatically once this turn lands in awaiting_feedback. The pending_complete
   // flush in processQueue is guarded on that status, so it waits for the agent to
   // finish before running git completion — and does so under the workspace lock,
@@ -603,7 +621,7 @@ router.post('/tasks/:taskId/touch', requireAuth, (req: Request, res: Response) =
   res.json({ previousOpenedAt, openedAt: now });
 });
 
-// Mark task as completed
+// Mark task as completed, or join the attempt that is already completing it.
 router.post('/tasks/:taskId/complete', requireAuth, async (req: Request, res: Response) => {
   const task = getTask(req.params.taskId);
   if (!task) {
@@ -611,85 +629,7 @@ router.post('/tasks/:taskId/complete', requireAuth, async (req: Request, res: Re
     return;
   }
 
-  // Only awaiting_feedback tasks can be completed. Running git ops on a
-  // working task would corrupt Claude's tree; completing queued/failed/
-  // cancelled tasks is semantically meaningless. (Re-checked under the lock
-  // below — this is just a cheap early-out.)
-  const isGitErrorFailedEarlyOut = task.status === 'failed' && task.failed_reason === 'git_error';
-  if (task.status !== 'awaiting_feedback' && task.status !== 'completed' && !isGitErrorFailedEarlyOut) {
-    res.status(400).json({ error: `Only tasks awaiting feedback can be completed (current status: ${task.status}).` });
-    return;
-  }
-
-  // Run the git completion and the status transition atomically under the
-  // per-workspace lock. The lock is the same one processQueue's deferred-
-  // completion path takes, so a manual complete can no longer race the queued
-  // completion (or a second complete click) and mark the task completed via a
-  // silent early-return while another attempt is still merging the PR.
-  const outcome = await withWorkspaceLock(task.workspace_id, async (): Promise<
-    | { code: 200; completed?: boolean }
-    | { code: 202 }
-    | { code: 400 | 404 | 409; error: string }
-  > => {
-    // Re-read inside the lock — a concurrent completion may have advanced the task.
-    const fresh = getTask(task.id);
-    if (!fresh) return { code: 404, error: 'Task not found' };
-
-    // Already completed by a concurrent/earlier request — treat as idempotent success.
-    if (fresh.status === 'completed') return { code: 200 };
-
-    // Allow retrying completion on a git-error failed task (user may have manually
-    // resolved the issue and is clicking "Retry completion").
-    const isGitErrorFailed = fresh.status === 'failed' && fresh.failed_reason === 'git_error';
-    if (fresh.status !== 'awaiting_feedback' && !isGitErrorFailed) {
-      return { code: 400, error: `Only tasks awaiting feedback can be completed (current status: ${fresh.status}).` };
-    }
-
-    // Other working tasks don't matter as long as they run in their own worktree.
-    // Only one running directly in the main checkout makes completion wait; it is
-    // then finalized by processQueue's pending_complete flush.
-    const blocker = getCompletionBlocker(fresh);
-    if (blocker) {
-      if (!fresh.pending_complete) {
-        setPendingComplete(fresh.id, true);
-        addMessage(fresh.id, 'system', `Completion queued — will finalize after task "${blocker.title}" finishes, because it is running directly in the main checkout.`, { source: req.authSource, clientLabel: req.clientLabel });
-      }
-      return { code: 202 };
-    }
-
-    // Handle git operations before marking complete — may block completion on
-    // uncommitted changes (remote disabled) or on any git failure.
-    const allowed = await handleTaskCompletionGit(fresh);
-    if (allowed === 'git_error') {
-      updateTaskStatus(fresh.id, 'failed', 'git_error');
-      return { code: 409, error: 'Cannot complete: git operation blocked. See task messages for the exact reason.' };
-    }
-    if (!allowed) {
-      // Intentional block (e.g. remote-disabled with uncommitted changes) —
-      // keep the task in awaiting_feedback so the user can commit and retry.
-      return { code: 409, error: 'Cannot complete: git operation blocked. See task messages for the exact reason.' };
-    }
-
-    setPendingComplete(fresh.id, false);
-    updateTaskStatus(fresh.id, 'completed');
-    return { code: 200, completed: true };
-  });
-
-  if (outcome.code === 200 && outcome.completed) {
-    // Free the port range (shuts down the task's preview server). The worktree is
-    // intentionally kept so the task can be reopened and continued; it is removed
-    // only when the task is deleted. Done outside the lock — processQueue
-    // re-acquires it, so neither may run while the lock is held. Backgrounded:
-    // the task is already marked completed, so the response needn't wait for
-    // these SSH round-trips.
-    runInBackground(`complete-cleanup ${task.id}`, async () => {
-      // Close the GitHub issue this task was created from, if any. No-op for
-      // every other task, and never fatal — see closeIssueForCompletedTask.
-      await closeIssueForCompletedTask(task.id);
-      await endTaskCleanup(task).catch(() => {});
-      await processQueue(task.workspace_id);
-    });
-  }
+  const outcome = await completeTask(task.id, { source: req.authSource, clientLabel: req.clientLabel });
 
   if (outcome.code === 202) {
     res.status(202).json({ task: getTask(task.id), queued: true });

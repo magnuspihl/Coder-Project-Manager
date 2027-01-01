@@ -15,7 +15,6 @@ import {
   deleteTask,
   setPendingComplete,
   resetTaskWakeCount,
-  getCompletionBlocker,
   getWorkingTaskCount,
   getMaxConcurrent,
   getTaskParticipants,
@@ -34,7 +33,6 @@ import {
   isTaskParticipantRunning,
   stopTaskParticipant,
   endTaskCleanup,
-  withWorkspaceLock,
   triggerManualReview, triggerManualAudit,
   getTaskBranchDiff,
   MAX_REVIEW_LOOPS,
@@ -43,7 +41,8 @@ import { sendFindingsToImplementer } from '../services/fix-send.js';
 import { auditSummary, auditView, countImplementerTurns, getLatestAudit } from '../services/audits.js';
 import { reviewStatusView } from '../services/test-env.js';
 import { listTaskEvents } from '../services/webhooks.js';
-import { handleTaskCompletionGit, removeTaskWorktree } from '../services/git.js';
+import { completeTask, COMPLETING_ERROR } from '../services/complete-task.js';
+import { removeTaskWorktree } from '../services/git.js';
 import { listWorkspaces, getWorkspace, stopWorkspace, startWorkspace, CoderAuthError } from '../services/coder.js';
 
 type AuthCtx = {
@@ -75,6 +74,7 @@ export function runSendFindings(
 ) {
   const task = getOwnedTask(input.task_id, ctx);
   if (!task) return errorResult('Task not found');
+  if (task.completing_since) return errorResult(COMPLETING_ERROR);
   const result = sendFindingsToImplementer({
     task,
     reviewIds: input.review_finding_ids,
@@ -220,6 +220,9 @@ function buildServer(ctx: AuthCtx): McpServer {
         updated_at: t.updated_at,
         completed_at: t.completed_at,
         failed_reason: t.failed_reason,
+        // Set while the task is being completed, and why the last attempt failed.
+        completing_since: t.completing_since,
+        completion_error: t.completion_error,
         verification_url: t.verification_url,
       }));
       return jsonResult({ workspace_id, count: tasks.length, tasks });
@@ -379,6 +382,7 @@ function buildServer(ctx: AuthCtx): McpServer {
     async ({ task_id, message }) => {
       const task = getOwnedTask(task_id, ctx);
       if (!task) return errorResult('Task not found');
+      if (task.completing_since) return errorResult(COMPLETING_ERROR);
       // A failed task is resumed the way the UI's Retry does it, but with the
       // caller's message — provided there is a session to say it to.
       const canRetry = task.status === 'failed' && !!task.claude_session_id && task.session_initialized !== 0 && hasAgentAnswered(task.id);
@@ -408,7 +412,7 @@ function buildServer(ctx: AuthCtx): McpServer {
   server.registerTool(
     'complete_task',
     {
-      description: 'Mark a task awaiting feedback as completed. Runs the task\'s git completion (commit/merge) before finalizing. Other tasks may keep working meanwhile; only if one is running directly in the main checkout (without its own worktree) is completion deferred until it finishes, with the task flagged pending-complete. Completing an already-completed task is a no-op.',
+      description: 'Mark a task awaiting feedback as completed. Runs the task\'s git completion (commit/merge) before finalizing. Other tasks may keep working meanwhile; only if one is running directly in the main checkout (without its own worktree) is completion deferred until it finishes, with the task flagged pending-complete. Completing an already-completed task is a no-op, and a call while the task is already being completed (completing_since is set) waits for that attempt and returns its outcome. On failure the error says why (also in completion_error); nothing was merged then unless it says so.',
       inputSchema: { task_id: z.string().describe('Task ID') },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
@@ -416,65 +420,7 @@ function buildServer(ctx: AuthCtx): McpServer {
       const task = getOwnedTask(task_id, ctx);
       if (!task) return errorResult('Task not found');
 
-      // Cheap early-out; re-checked under the lock below.
-      const isGitErrorFailedEarlyOut = task.status === 'failed' && task.failed_reason === 'git_error';
-      if (task.status !== 'awaiting_feedback' && task.status !== 'completed' && !isGitErrorFailedEarlyOut) {
-        return errorResult(`Only tasks awaiting feedback can be completed (current status: ${task.status}).`);
-      }
-
-      // Run git completion and the status transition atomically under the
-      // per-workspace lock so a manual complete cannot race the queued
-      // deferred-completion path (or a second complete) — mirrors the REST
-      // POST /tasks/:id/complete handler.
-      const outcome = await withWorkspaceLock(task.workspace_id, async (): Promise<
-        | { code: 200; completed?: boolean }
-        | { code: 202 }
-        | { code: 400 | 404 | 409; error: string }
-      > => {
-        const fresh = getTask(task.id);
-        if (!fresh) return { code: 404, error: 'Task not found' };
-        if (fresh.status === 'completed') return { code: 200 };
-        const isGitErrorFailed = fresh.status === 'failed' && fresh.failed_reason === 'git_error';
-        if (fresh.status !== 'awaiting_feedback' && !isGitErrorFailed) {
-          return { code: 400, error: `Only tasks awaiting feedback can be completed (current status: ${fresh.status}).` };
-        }
-
-        // Defer only for a task running directly in the main checkout (see
-        // getCompletionBlocker) — mirrors the REST handler.
-        const blocker = getCompletionBlocker(fresh);
-        if (blocker) {
-          if (!fresh.pending_complete) {
-            setPendingComplete(fresh.id, true);
-            addMessage(fresh.id, 'system', `Completion queued — will finalize after task "${blocker.title}" finishes, because it is running directly in the main checkout.`, { source: ctx.authSource, clientLabel: ctx.clientLabel });
-          }
-          return { code: 202 };
-        }
-
-        const allowed = await handleTaskCompletionGit(fresh);
-        if (allowed === 'git_error') {
-          updateTaskStatus(fresh.id, 'failed', 'git_error');
-          return { code: 409, error: 'Cannot complete: git operation blocked. See task messages for the exact reason.' };
-        }
-        if (!allowed) {
-          // Intentional block (e.g. remote-disabled with uncommitted changes) — keep awaiting_feedback.
-          return { code: 409, error: 'Cannot complete: git operation blocked. See task messages for the exact reason.' };
-        }
-
-        setPendingComplete(fresh.id, false);
-        updateTaskStatus(fresh.id, 'completed');
-        return { code: 200, completed: true };
-      });
-
-      if (outcome.code === 200 && outcome.completed) {
-        // Free the port range; keep the worktree (removed only on delete).
-        // Outside the lock — processQueue re-acquires it. Backgrounded: the
-        // task is already marked completed.
-        runInBackground(`complete-cleanup ${task.id}`, async () => {
-          await endTaskCleanup(task).catch(() => {});
-          await processQueue(task.workspace_id);
-        });
-      }
-
+      const outcome = await completeTask(task.id, { source: ctx.authSource, clientLabel: ctx.clientLabel });
       if (outcome.code === 202) {
         return jsonResult({ ok: true, queued: true, task: getTask(task.id) });
       }
@@ -495,6 +441,7 @@ function buildServer(ctx: AuthCtx): McpServer {
     async ({ task_id }) => {
       const task = getOwnedTask(task_id, ctx);
       if (!task) return errorResult('Task not found');
+      if (task.completing_since) return errorResult(COMPLETING_ERROR);
       if (task.status !== 'awaiting_feedback') {
         return errorResult(`Only tasks awaiting feedback can be reviewed (current status: ${task.status}).`);
       }

@@ -51,6 +51,8 @@ import { playChime } from '../utils/chime';
 import { awaitingUserCount, displayStatus, startedNeedingUser, statusLabel } from '../utils/taskStatus';
 import { useDraft, useSessionState } from '../hooks/useDraft';
 import TaskDetailModal from '../components/TaskDetailModal';
+import CompletionFailure from '../components/CompletionFailure';
+import { unrecordedFailure, type UnrecordedFailure } from '../utils/completionFailure';
 import IssueTaskModal from '../components/IssueTaskModal';
 import MarkdownComposer from '../components/MarkdownComposer';
 import PendingFiles from '../components/PendingFiles';
@@ -95,6 +97,7 @@ const STATUS_COLORS: Record<string, string> = {
   queued: 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400',
   working: 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400',
   awaiting_feedback: 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-400',
+  completing: 'bg-teal-100 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300',
   completed: 'bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-400',
   failed: 'bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-400',
   sleeping: 'bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300',
@@ -318,7 +321,9 @@ export default function WorkspacesPage() {
   // Tasks with a completion request in flight. Completing runs the git merge
   // synchronously on the server (several SSH round-trips), so the button needs
   // busy feedback; the other task actions return near-instantly.
+  // (A completion started elsewhere is known from `completing_since` on the task.)
   const [completingTaskIds, setCompletingTaskIds] = useState<Set<string>>(new Set());
+  const [completeErrors, setCompleteErrors] = useState<Record<string, UnrecordedFailure | null>>({});
   const [newTaskWorkspaceId, setNewTaskWorkspaceId] = useSessionState<string | null>('newTaskWorkspaceId', null);
   // Workspace whose GitHub issue browser is open ("+ Issue"). Shares the model
   // and subscription pickers with the inline composer below, so only one of the
@@ -459,7 +464,8 @@ export default function WorkspacesPage() {
     tc => tc.working > 0 || tc.queued > 0
   );
   const pollMsRef = useRef(5000);
-  pollMsRef.current = hasActiveTasks ? 5000 : 15000;
+  const anyCompleting = Object.values(tasksByWorkspace).some(ts => ts.some(t => t.completing_since));
+  pollMsRef.current = hasActiveTasks || anyCompleting ? 5000 : 15000;
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
@@ -767,25 +773,30 @@ export default function WorkspacesPage() {
     await loadData();
   };
 
-  const handleComplete = async (e: React.MouseEvent, taskId: string) => {
-    e.preventDefault();
-    e.stopPropagation();
+  /**
+   * Complete a task, for the cards and for the task view alike: this page outlives
+   * the view, so "Completing…" and a failure are still shown after leaving it.
+   * Returns the updated task, or null if it failed.
+   */
+  const runComplete = async (task: Task): Promise<Task | null> => {
+    const taskId = task.id;
     setCompletingTaskIds(prev => new Set(prev).add(taskId));
+    setCompleteErrors(({ [taskId]: _old, ...rest }) => rest);
+    let updated: Task | null = null;
     try {
-      await completeTask(taskId);
+      ({ task: updated } = await completeTask(taskId));
     } catch (err: unknown) {
-      if (err instanceof Error && err.message.includes('uncommitted')) {
-        alert(err.message);
-      }
-    } finally {
-      setCompletingTaskIds(prev => {
-        const next = new Set(prev);
-        next.delete(taskId);
-        return next;
-      });
+      setCompleteErrors(prev => ({ ...prev, [taskId]: unrecordedFailure(err, task) }));
     }
-    await loadData();
+    // Only let go once the list has the outcome, or the button would flash back.
+    void loadData().finally(() => setCompletingTaskIds(prev => {
+      const next = new Set(prev);
+      next.delete(taskId);
+      return next;
+    }));
+    return updated;
   };
+  const isCompleting = (task: Task) => !!task.completing_since || completingTaskIds.has(task.id);
 
   const handleRetry = async (e: React.MouseEvent, taskId: string) => {
     e.preventDefault();
@@ -1209,8 +1220,8 @@ export default function WorkspacesPage() {
               ⏰ {timeUntil(task.wake_at)}
             </span>
           )}
-          <span className={`text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${STATUS_COLORS[displayStatus(task)] || ''}`}>
-            {statusLabel(displayStatus(task))}
+          <span className={`text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${STATUS_COLORS[isCompleting(task) ? 'completing' : displayStatus(task)] || ''}`}>
+            {statusLabel(isCompleting(task) ? 'completing' : displayStatus(task))}
           </span>
         </div>
       </div>
@@ -1223,6 +1234,14 @@ export default function WorkspacesPage() {
           </span>
         </div>
       )}
+      <CompletionFailure
+        compact
+        task={task}
+        requestError={completeErrors[task.id]}
+        completing={isCompleting(task)}
+        onRetry={() => void runComplete(task)}
+        onResolving={() => void loadData()}
+      />
       {(portsByTaskId[task.id]?.length ?? 0) > 0 && (
         <div className="mt-2 flex items-center gap-1.5 flex-wrap">
           {portsByTaskId[task.id].map((p) => (
@@ -1261,12 +1280,12 @@ export default function WorkspacesPage() {
           )}
           {task.status === 'awaiting_feedback' && (
             <button
-              onClick={(e) => handleComplete(e, task.id)}
-              disabled={!!task.pending_complete || completingTaskIds.has(task.id)}
+              onClick={(e) => { e.stopPropagation(); void runComplete(task); }}
+              disabled={!!task.pending_complete || isCompleting(task)}
               className={`p-1.5 text-white rounded transition-colors disabled:opacity-50 ${forkPrSettings[task.workspace_id] ? 'bg-amber-600 hover:bg-amber-700' : 'bg-green-600 hover:bg-green-700'}`}
-              title={task.pending_complete ? 'Completion queued — will finalize once the working task finishes' : completingTaskIds.has(task.id) ? (forkPrSettings[task.workspace_id] ? 'Opening draft PR…' : 'Completing — merging the task branch…') : `${forkPrSettings[task.workspace_id] ? 'Open draft PR' : 'Mark Complete'}${task.github_issue_number ? ` (also closes issue #${task.github_issue_number})` : ''}`}
+              title={isCompleting(task) ? (forkPrSettings[task.workspace_id] ? 'Opening draft PR…' : 'Completing — merging the task branch…') : task.pending_complete ? 'Completion queued — will finalize once the working task finishes' : `${forkPrSettings[task.workspace_id] ? 'Open draft PR' : 'Mark Complete'}${task.github_issue_number ? ` (also closes issue #${task.github_issue_number})` : ''}`}
             >
-              {completingTaskIds.has(task.id) ? (
+              {isCompleting(task) ? (
                 <div className="animate-spin h-4 w-4 border-2 border-white border-t-transparent rounded-full" />
               ) : (
                 <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
@@ -1275,7 +1294,8 @@ export default function WorkspacesPage() {
               )}
             </button>
           )}
-          {(task.status === 'failed' || task.status === 'cancelled') && (
+          {/* After a git failure the notice above has the right actions; this one would tell the agent to carry on. */}
+          {((task.status === 'failed' && task.failed_reason !== 'git_error') || task.status === 'cancelled') && (
             <button
               onClick={(e) => handleRetry(e, task.id)}
               className={`p-1.5 text-white rounded transition-colors ${task.status === 'failed' ? 'bg-red-600 hover:bg-red-700' : 'bg-orange-600 hover:bg-orange-700'}`}
@@ -2220,6 +2240,9 @@ export default function WorkspacesPage() {
           taskId={selectedTaskId}
           onClose={() => setSelectedTaskId(null)}
           onTaskChanged={loadData}
+          onComplete={runComplete}
+          completeRequested={completingTaskIds.has(selectedTaskId)}
+          completeRequestError={completeErrors[selectedTaskId]}
         />
       )}
 

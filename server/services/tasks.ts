@@ -53,6 +53,10 @@ export interface Task {
   preview_started_at: string | null;
   caveman: string | null;
   pending_complete: number;
+  /** When the running completion attempt started; null when none is. See complete-task.ts. */
+  completing_since: string | null;
+  /** Why the last completion attempt failed; cleared by a new attempt or a new turn. */
+  completion_error: string | null;
   session_initialized: number;
   total_input_tokens: number;
   total_output_tokens: number;
@@ -578,6 +582,8 @@ export function updateTaskStatus(taskId: string, status: string, failedReason?: 
   if (status !== 'queued') {
     db.prepare('UPDATE tasks SET pending_resume = NULL WHERE id = ? AND pending_resume IS NOT NULL').run(taskId);
   }
+  // A new turn or a finished completion makes the last completion failure history.
+  if (status !== 'failed' && status !== 'awaiting_feedback') setCompletionError(taskId, null);
   if (before && before.status !== status) emitTaskStatusChanged(taskId, before.status, status);
 }
 
@@ -1058,6 +1064,14 @@ export function setPendingComplete(taskId: string, value: boolean): void {
   getDb().prepare('UPDATE tasks SET pending_complete = ? WHERE id = ?').run(value ? 1 : 0, taskId);
 }
 
+export function setCompleting(taskId: string, value: boolean): void {
+  getDb().prepare('UPDATE tasks SET completing_since = ? WHERE id = ?').run(value ? new Date().toISOString() : null, taskId);
+}
+
+export function setCompletionError(taskId: string, error: string | null): void {
+  getDb().prepare('UPDATE tasks SET completion_error = ? WHERE id = ?').run(error, taskId);
+}
+
 /**
  * Replace the task's claude_session_id with a new UUID and mark the session as
  * uninitialized. The next launch will use `--session-id` (creating a fresh
@@ -1092,9 +1106,10 @@ export function getPendingCompletionTask(workspaceId: string): Task | undefined 
   // it would strand pending_complete=1 forever and the promised completion would
   // silently never run.
   //
-  // One that is still blocked by a task in the main checkout stays pending.
+  // One that is still blocked by a task in the main checkout stays pending, and
+  // one that is being completed by request right now is left to that attempt.
   const pending = getDb()
-    .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND pending_complete = 1 AND (status = 'awaiting_feedback' OR (status = 'failed' AND failed_reason = 'git_error')) AND deleted_at IS NULL ORDER BY position ASC")
+    .prepare("SELECT * FROM tasks WHERE workspace_id = ? AND pending_complete = 1 AND completing_since IS NULL AND (status = 'awaiting_feedback' OR (status = 'failed' AND failed_reason = 'git_error')) AND deleted_at IS NULL ORDER BY position ASC")
     .all(workspaceId) as Task[];
   return pending.find(t => !getCompletionBlocker(t));
 }

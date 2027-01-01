@@ -1,13 +1,16 @@
 /**
- * What a task's status means to the person looking at it. The one difference
- * from the stored status: `awaiting_feedback` with a wake-up armed is asleep —
- * the agent resumes by itself, so it is not waiting for anybody.
+ * What a task's status means to the person looking at it. It differs from the
+ * stored status in two cases: a task that is being completed right now, and
+ * `awaiting_feedback` with a wake-up armed, which is asleep — the agent resumes
+ * by itself, so it is not waiting for anybody.
  */
-export function displayStatus(task: { status: string; wake_at?: string | null }): string {
+export function displayStatus(task: { status: string; wake_at?: string | null; completing_since?: string | null }): string {
+  if (task.completing_since) return 'completing';
   return task.status === 'awaiting_feedback' && task.wake_at ? 'sleeping' : task.status;
 }
 
 export function statusLabel(displayed: string): string {
+  if (displayed === 'completing') return 'Completing…';
   return displayed === 'sleeping' ? 'Sleeping' : displayed.replace('_', ' ');
 }
 

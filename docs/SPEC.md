@@ -121,6 +121,9 @@ Coder Project Manager is a web application that provides a task queue and conver
 - Only **one task per workspace** can be in `working` state at a time.
 - When a task transitions to `completed`, the queue service automatically starts the next `queued` task for that workspace (if any).
 - Completing a task does not wait for other working tasks: each has its own worktree. The one exception is a task running directly in the main checkout (its worktree could not be created) — completion updates that checkout, so it is queued (`pending_complete`) until that task's turn ends.
+- While a completion runs, or waits for the workspace lock, the task carries `completing_since`, and every client shows "Completing…" with the button disabled. Another completion request for the same task — REST or MCP — joins that attempt and gets its outcome; only a request made after the outcome was reported is a retry. Messages that would start a new turn are refused (409) meanwhile. All ways to complete go through `services/complete-task.ts`.
+- If completing fails, `completion_error` holds the reason until the next attempt or turn, and both the list and the task view show it. A git failure sets the task to `failed` with `failed_reason = 'git_error'`; from there the user can have the agent resolve it (completion then runs by itself) or retry.
+- A CPM restart during a completion ends the attempt: at startup the mark is cleared and `completion_error` says so. Completing again is safe.
 - When a user replies to an `awaiting_feedback` task, it transitions back to `working` and Claude resumes the session.
 - A `failed` task can be retried (re-queued) by the user.
 - Users can reorder `queued` tasks.
@@ -479,7 +482,7 @@ CREATE TABLE sessions (
 | `GET` | `/api/tasks/:taskId` | Gets task details with messages |
 | `PUT` | `/api/tasks/:taskId` | Updates task (reorder, edit prompt) |
 | `POST` | `/api/tasks/:taskId/reply` | Sends follow-up message (resumes Claude) |
-| `POST` | `/api/tasks/:taskId/complete` | Marks task as completed |
+| `POST` | `/api/tasks/:taskId/complete` | Completes the task, or joins the attempt already under way. 200 completed, 202 deferred, 409 failed (`error` is the reason) |
 | `POST` | `/api/tasks/:taskId/retry` | Retries a failed task |
 | `POST` | `/api/tasks/:taskId/wake` | Fires a scheduled wake-up now instead of waiting |
 | `DELETE` | `/api/tasks/:taskId/wake` | Cancels a scheduled wake-up without replying |

@@ -19,6 +19,7 @@ import { handleMcpRequest, handleMcpMethodNotAllowed } from './mcp/index.js';
 // Initialize database on import
 import './db/index.js';
 import { abandonRunningAudits } from './services/audits.js';
+import { recoverInterruptedCompletions } from './services/complete-task.js';
 import { reconnectWorkingTasks, startRateLimitRetryPoller, startWakePoller, startPreviewWatchdog, sweepOrphanedWorktreeProcesses } from './services/claude.js';
 import { startWorktreeReconciler } from './services/git.js';
 import { startPortJanitor } from './services/port-janitor.js';
@@ -74,6 +75,8 @@ app.listen(PORT, '0.0.0.0', () => {
   try { startWebhookDispatcher(); } catch (err) { console.error('[webhooks] Could not start dispatcher:', (err as Error).message?.slice(0, 200)); }
   // An audit's runner lives in memory; whatever a restart left 'running' is not running.
   try { abandonRunningAudits(); } catch (err) { console.error('[audit] Could not clear stale audits:', (err as Error).message?.slice(0, 200)); }
+  // The same goes for a completion. Before reconnectWorkingTasks, which runs the queue.
+  try { recoverInterruptedCompletions(); } catch (err) { console.error('[complete] Could not clear interrupted completions:', (err as Error).message?.slice(0, 200)); }
   reconnectWorkingTasks().catch(err => {
     console.error('[recovery] Unhandled error during task reconnect:', (err as Error).message?.slice(0, 200));
   });
