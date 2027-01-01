@@ -1066,6 +1066,9 @@ async function isMergeInProgress(ws: string, dir: string, userId: string | null)
  * not the task's doing. So a file only counts when markers are added compared
  * with every version of the default branch the task may have them from: where the
  * branch left it, its current tip, and the commit being merged in, if any.
+ * A marker line that is merely moved within a file is not added: it offsets the
+ * identical line removed there. Only identical ones, so that a real conflict is
+ * not hidden by an example that was deleted from the same file.
  *
  * Only `<<<<<<<` and `>>>>>>>` count. A lone `=======` is also how Markdown and
  * reStructuredText underline a heading. The length is Git's own per-path
@@ -1077,7 +1080,8 @@ async function findUnresolvedConflicts(
 ): Promise<{ unmerged: string[]; withMarkers: string[] }> {
   const [remote, ...branch] = defaultRef.split('/');
   const diff =
-    `git -c core.quotePath=false diff --cached -M -U0 --no-color --no-ext-diff --no-textconv ` +
+    // --text: files marked `-diff` (lockfiles, often) can hold conflicts too, and -G skips them without it.
+    `git -c core.quotePath=false diff --cached --text -M -U0 --no-color --no-ext-diff --no-textconv ` +
     `--src-prefix=a/ --dst-prefix=b/ -G"^(<{7,}|>{7,})"`;
   const out = await coderSsh(ws, shScript(dir, [
     `U=$(git -c core.quotePath=false diff --name-only --diff-filter=U) || exit 1`,
@@ -1091,7 +1095,7 @@ async function findUnresolvedConflicts(
     `against() {`,
     `  GIT_INDEX_FILE="$T/index" ${diff} "$1" > "$T/diff" || exit 1`,
     `  echo "CPM-BASE $1"`,
-    `  grep -aE '^(diff --git |@@ |[+]{3} |[+](<{7,}|>{7,})([[:space:]]|$))' "$T/diff" | sed 's/^/CPM-DIFF /'`,
+    `  grep -aE '^(diff --git |@@ |[+]{3} |[-+](<{7,}|>{7,})([[:space:]]|$))' "$T/diff" | sed 's/^/CPM-DIFF /'`,
     `}`,
     `TIP=$(git rev-parse --verify ${shellEscape(defaultRef)}) || exit 1`,
     `against "$TIP"`,
@@ -1103,8 +1107,8 @@ async function findUnresolvedConflicts(
   const unmerged = taggedLines(out, 'CPM-UNMERGED');
   if (unmerged.length > 0) return { unmerged, withMarkers: [] };
 
-  // Per baseline: file → the marker lengths the task adds to it.
-  const perBase: Array<Map<string, Set<number>>> = [];
+  // Per baseline: file → marker line → how often it is added, minus how often it is removed.
+  const perBase: Array<Map<string, Map<string, number>>> = [];
   let file = '';
   let inHeader = false;
   for (const line of out.split(/\r?\n/)) {
@@ -1115,14 +1119,18 @@ async function findUnresolvedConflicts(
     else if (text.startsWith('@@ ')) inHeader = false;
     // Git ends the name with a tab when it contains a space, and quotes unusual ones.
     else if (inHeader) file = text.replace(/^\+\+\+ "?b\//, '').replace(/"?\t?$/, '');
-    else if (/^\+[<>]/.test(text)) {
-      const found = perBase[perBase.length - 1];
-      const size = /^\+([<>]+)/.exec(text)![1].length;
-      found.set(file, (found.get(file) ?? new Set()).add(size));
+    else if (/^[-+][<>]/.test(text)) {
+      const files = perBase[perBase.length - 1];
+      const lines = files.get(file) ?? new Map<string, number>();
+      files.set(file, lines);
+      const marker = text.slice(1).trimEnd();
+      lines.set(marker, (lines.get(marker) ?? 0) + (text[0] === '+' ? 1 : -1));
     }
   }
   if (perBase.length === 0) throw new Error('could not check the worktree for unresolved conflicts');
-  const suspects = [...perBase[0].keys()].filter(f => perBase.every(m => m.has(f)));
+  const addedSizes = (files: Map<string, Map<string, number>>, f: string): number[] =>
+    [...(files.get(f) ?? [])].filter(([, net]) => net > 0).map(([marker]) => /^[<>]+/.exec(marker)![0].length);
+  const suspects = [...perBase[0].keys()].filter(f => perBase.every(files => addedSizes(files, f).length > 0));
   if (suspects.length === 0) return { unmerged: [], withMarkers: [] };
 
   const attrs = taggedLines(await coderSsh(ws, shScript(dir, [
@@ -1132,7 +1140,7 @@ async function findUnresolvedConflicts(
   ]), GIT_T_READ, userId), 'CPM-SIZE');
   return {
     unmerged: [],
-    withMarkers: suspects.filter((f, i) => perBase[0].get(f)!.has(parseInt(attrs[i], 10) || 7)),
+    withMarkers: suspects.filter((f, i) => addedSizes(perBase[0], f).includes(parseInt(attrs[i], 10) || 7)),
   };
 }
 

@@ -66,7 +66,8 @@ changes for the lifetime of a task.
    - **Azure DevOps**: driven over the REST API with `curl` (no `az` CLI needed — nothing to install). Create the PR (or reuse the active one), then `PATCH status=completed` with `completionOptions.deleteSourceBranch` + `mergeStrategy=noFastForward`, and poll the PR status until ADO reports it `completed` (completion is async). Authenticates via HTTP Basic using the workspace's `ADO_PAT` (the same token that pre-authenticates git over HTTPS); the auth header is built remotely so the PAT never leaves the workspace.
 6. Task status → `completed`. The worktree is kept until the task is deleted, so the task can be reopened.
 
-**Unresolved conflicts** are unmerged paths, or `<<<<<<<` / `>>>>>>>` lines that the task adds — committed, staged, or not yet added. "Adds" means compared with the default branch: a file that already has such text there (docs, test fixtures) blocks nothing. A task that adds such a file on purpose declares it with Git's own attribute for this, in `.gitattributes`:
+**Unresolved conflicts** are unmerged paths, or `<<<<<<<` / `>>>>>>>` lines that the task adds — committed, staged, or not yet added. "Adds" means compared with the default branch: a file that already has such text there (docs, test fixtures) blocks nothing, and neither does moving it within the file. Files whose diffs are hidden with the `-diff`
+attribute are checked as well. A task that adds such a file on purpose declares it with Git's own attribute for this, in `.gitattributes`:
 
 ```
 test/fixtures/conflict.txt conflict-marker-size=32

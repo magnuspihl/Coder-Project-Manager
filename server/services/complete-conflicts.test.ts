@@ -147,6 +147,13 @@ dbTest('a file on the default branch that quotes conflict markers blocks nothing
   assert.equal(onMain(r, 'handbook.md'), 'No examples any more.');
 });
 
+dbTest('deleting a conflict-marker example does not hide a real conflict in the same file', async () => {
+  const r = newRepo('swapped');
+  const { id } = await newTask(r, { 'guide.md': `No example any more.\n${CONFLICTED}` });
+  assert.equal((await complete(id)).status, 409);
+  assert.match(task(id).completion_error!, /conflict markers .* in `guide\.md`/);
+});
+
 dbTest('a heading underlined with ======= is not mistaken for a conflict', async () => {
   const r = newRepo('heading');
   const { id } = await newTask(r, { 'readme.rst': 'Install\n=======\n\nRun it.\n' });
